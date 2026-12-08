@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from msgdb import crypto, query, store, sync as sync_mod
+from msgdb import crypto, query, sites, store, sync as sync_mod
 
 
 def _emit(payload: dict, code: int = 0) -> int:
@@ -82,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
     gm.add_argument("chat")
     gm.add_argument("--account")
 
+    st = sub.add_parser("sites", help="查断点偏移（capture 用）")
+    st.add_argument("--version", required=True)
+    st.add_argument("--arch", required=True)
+
     args = ap.parse_args(argv)
     root = Path(args.root) if args.root else store.root_dir()
     files = Path(args.files) if args.files else store.files_root()
@@ -103,6 +107,13 @@ def main(argv: list[str] | None = None) -> int:
                     max_db_mb=args.max_db_mb,
                 )
             return _emit(result)
+
+        if args.cmd == "sites":
+            site = sites.lookup(args.version, args.arch)
+            if site is None:
+                return _emit({"ok": False, "error": "capture_unsupported", "version": args.version, "arch": args.arch}, 1)
+            offset, ptr_reg, len_reg = site
+            return _emit({"ok": True, "offset": offset, "ptr_reg": ptr_reg, "len_reg": len_reg})
 
         if args.cmd == "key":
             if args.raw:
