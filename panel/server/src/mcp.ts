@@ -8,6 +8,7 @@ import { unlink } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
+import { msgdbStatus, msgdbQuery, type MsgdbResult } from './msgdb.js';
 import type { ClipboardTextResult, RuntimeState, TransferFile, WechatStatus } from './docker.js';
 import {
   compareSessionFingerprints,
@@ -179,6 +180,7 @@ export interface WriteRateLimitConfig {
 export interface McpDeps {
   authToken?: string;
   allowWrite?: boolean;
+  allowDbRead?: boolean;
   allowAutoSend?: boolean;
   allowedHosts: string[];
   panelVersion: string;
@@ -491,6 +493,115 @@ export const MCP_TOOLS: Tool[] = [
         },
       },
       required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+];
+
+// 读侧工具：解密本地库后的结构化聊天数据。整体由 MCP_ALLOW_DB_READ=1 控制，
+// 关闭时这些工具不注册（调用方看到 unknown_tool），和写工具的处理一致。
+export const MCP_DB_TOOLS: Tool[] = [
+  {
+    name: 'woc_db_status',
+    description:
+      'Read-only status of local chat databases: WeChat version/arch, accounts, which DBs are cached, decrypted page counts, WAL segments, cache size, and whether a passphrase is stored. Use it before other db tools; it tells you if you must ask the operator to authorize the instance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string', description: 'Instance ID (from woc_list_instances).' },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_list_chats',
+    description:
+      'List recent chats, newest first. unread_count is the PC client snapshot (cleared when a human opens the chat) and is for display only. Use before_sort_ts from the last item for paging.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        account: { type: 'string', description: 'Account username; required when the instance has more than one.' },
+        limit: { type: 'number', description: 'Max chats (default 50, cap 200).' },
+        before_sort_ts: { type: 'number', description: 'Page backward from this sort_timestamp.' },
+        unread_only: { type: 'boolean' },
+        include_hidden: { type: 'boolean' },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_get_messages',
+    description:
+      'Read messages from one chat, newest first. local_id is monotonic within a chat. To process only new messages, persist the highest local_id you have handled (returned as next_after_local_id) and pass it as after_local_id next time. Without it you will re-read the same tail. Do not reuse a cursor across chats. Reading never marks messages as read in WeChat; the panel stores no processing state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        chat: { type: 'string', description: 'Chat username (from woc_list_chats), e.g. wxid_xxx or 123@chatroom.' },
+        account: { type: 'string' },
+        limit: { type: 'number', description: 'Max messages (default 50, cap 200).' },
+        before_local_id: { type: 'number', description: 'Page backward (older).' },
+        after_local_id: { type: 'number', description: 'Only messages newer than this cursor.' },
+      },
+      required: ['instance_id', 'chat'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_search_messages',
+    description:
+      'Keyword search over local message text (LIKE scan, no index). Provide chat or since to bound the scan; without either it stops early and sets scan_truncated. Text is capped per message and group prefixes are stripped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        query: { type: 'string', description: 'Keyword, at least 2 characters.' },
+        account: { type: 'string' },
+        chat: { type: 'string', description: 'Limit to one chat.' },
+        since: { type: 'number', description: 'Unix seconds; only messages at or after this time.' },
+        limit: { type: 'number', description: 'Max hits (default 20, cap 50).' },
+      },
+      required: ['instance_id', 'query'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_list_contacts',
+    description:
+      'Search contacts and groups by username, alias, remark or nickname. Returns username/alias/remark/nick_name plus is_group/is_friend; never returns phone numbers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        query: { type: 'string', description: 'At least 2 characters.' },
+        account: { type: 'string' },
+        limit: { type: 'number', description: 'Max contacts (default 20, cap 50).' },
+      },
+      required: ['instance_id', 'query'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_get_chat_members',
+    description:
+      'List participants of a group chat. The member blob is not parsed yet, so this is derived from message senders (source=messages, degraded=true): members who never spoke are missing. Treat the result as a subset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        chat: { type: 'string', description: 'Group chat username (…@chatroom).' },
+        account: { type: 'string' },
+      },
+      required: ['instance_id', 'chat'],
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -1179,6 +1290,7 @@ function parseScreenshotArgs(args: Record<string, unknown>, allowCrop = true): S
 
 interface McpRuntimeState {
   allowWrite: boolean;
+  allowDbRead: boolean;
   allowAutoSend: boolean;
   videoPathRoots: string[];
   videoStore: VideoTokenStore;
@@ -1186,7 +1298,34 @@ interface McpRuntimeState {
   confirmFocusCheck: boolean;
   draftStore: DraftStore;
   rateLimiter: WriteRateLimiter;
+  dbRate: Map<string, number[]>;
   now: () => number;
+}
+
+const DB_TOOL_NAMES = new Set(MCP_DB_TOOLS.map((t) => t.name));
+const DB_RESPONSE_LIMIT = 512 * 1024;
+
+function clampNumber(value: unknown, fallback: number, max: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.min(Math.floor(value), max)
+    : fallback;
+}
+
+/** 响应超过 512 KB 时按「整条」回退数组尾部，并置 truncated。 */
+function capDbResponse(res: MsgdbResult): MsgdbResult {
+  if (Buffer.byteLength(JSON.stringify(res), 'utf8') <= DB_RESPONSE_LIMIT) return res;
+  const copy: Record<string, unknown> = { ...res };
+  for (const key of ['messages', 'hits', 'chats', 'contacts', 'members']) {
+    const list = copy[key];
+    if (!Array.isArray(list)) continue;
+    const trimmed = [...list];
+    while (trimmed.length > 1 && Buffer.byteLength(JSON.stringify({ ...copy, [key]: trimmed }), 'utf8') > DB_RESPONSE_LIMIT) {
+      trimmed.pop();
+    }
+    copy[key] = trimmed;
+    copy.truncated = true;
+  }
+  return copy as MsgdbResult;
 }
 
 function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
@@ -1194,7 +1333,63 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
   const writeTools = state.allowWrite
     ? MCP_WRITE_TOOLS.filter((t) => state.allowAutoSend || (t.name !== 'woc_send_message' && t.name !== 'woc_send_image' && t.name !== 'woc_send_video'))
     : [];
-  const activeTools = [...MCP_TOOLS, ...writeTools];
+  const dbTools = state.allowDbRead ? MCP_DB_TOOLS : [];
+  const activeTools = [...MCP_TOOLS, ...dbTools, ...writeTools];
+  // 读侧的实例允许列表：为空沿用现状（令牌可见全部实例），非空时越权返回 instance_forbidden。
+  const dbAllowedInstances = (process.env.MCP_DB_INSTANCES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const dbInstanceAllowed = (id: string) => dbAllowedInstances.length === 0 || dbAllowedInstances.includes(id);
+
+  // 读侧限速：按实例 120 次/分、单个会话 30 次/分。key 是无界增长的会话名，
+  // 所以每 5 分钟清一次过期窗口，避免长驻进程里越攒越多。
+  const dbRate = (instanceId: string, chat: string | undefined): boolean => {
+    const nowMs = state.now();
+    if (Math.floor(nowMs / 300000) !== Math.floor((state.dbRate.get('__sweep')?.[0] ?? 0) / 300000)) {
+      for (const [k, hits] of state.dbRate) {
+        if (k !== '__sweep' && hits.every((t) => nowMs - t >= 60000)) state.dbRate.delete(k);
+      }
+      state.dbRate.set('__sweep', [nowMs]);
+    }
+    const check = (key: string, max: number): boolean => {
+      const hits = (state.dbRate.get(key) ?? []).filter((t) => nowMs - t < 60000);
+      if (hits.length >= max) {
+        state.dbRate.set(key, hits);
+        return false;
+      }
+      hits.push(nowMs);
+      state.dbRate.set(key, hits);
+      return true;
+    };
+    if (!check(`i:${instanceId}`, 120)) return false;
+    if (chat && !check(`c:${instanceId}:${chat}`, 30)) return false;
+    return true;
+  };
+
+  const auditDb = (
+    tool: string,
+    instanceId: string,
+    chat: string | undefined,
+    res: { ok: boolean; error?: string },
+    durationMs: number,
+  ) => {
+    // 审计只记 chat 的哈希与响应大小，绝不记会话名、正文或口令。
+    const chatHash = chat ? createHash('sha256').update(chat).digest('hex').slice(0, 12) : '-';
+    const bytes = Buffer.byteLength(JSON.stringify(res), 'utf8');
+    log(
+      `[mcp-audit] ${JSON.stringify({
+        ts: new Date(state.now()).toISOString(),
+        tool,
+        instance_id: instanceId,
+        chat_hash: chatHash,
+        bytes,
+        ok: res.ok,
+        error: res.error,
+        duration_ms: durationMs,
+      })}`,
+    );
+  };
 
   const auditWrite = (entry: {
     tool: string;
@@ -1565,6 +1760,12 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
     }
 
+    // 读侧总开关同理：关闭时这些工具不注册，调用方看到的是 unknown_tool。
+    if (DB_TOOL_NAMES.has(toolName) && !state.allowDbRead) {
+      log(`[mcp] tool=${toolName} instanceId=- durationMs=${state.now() - t0} ok=false reason=unknown_tool`);
+      return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
+    }
+
     // Auto-send is a separate switch on top of MCP_ALLOW_WRITE: without it the tool does not exist.
     if ((toolName === 'woc_send_message' || toolName === 'woc_send_image' || toolName === 'woc_send_video') && !state.allowAutoSend) {
       log(`[mcp] tool=${toolName} instanceId=- durationMs=${state.now() - t0} ok=false reason=unknown_tool`);
@@ -1844,6 +2045,92 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
               },
             ],
           };
+        }
+
+        // ---------- Read-only chat database tools (gated by MCP_ALLOW_DB_READ=1) ----------
+        case 'woc_db_status': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          if (!dbInstanceAllowed(id)) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=instance_forbidden`);
+            return jsonTextResult({ ok: false, error: 'instance_forbidden', instance_id: id }, true);
+          }
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const res = await msgdbStatus(inst);
+          auditDb(toolName, inst.id, undefined, res, state.now() - t0);
+          return jsonTextResult(res, !res.ok);
+        }
+
+        case 'woc_list_chats':
+        case 'woc_get_messages':
+        case 'woc_search_messages':
+        case 'woc_list_contacts':
+        case 'woc_get_chat_members': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          if (!dbInstanceAllowed(id)) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=instance_forbidden`);
+            return jsonTextResult({ ok: false, error: 'instance_forbidden', instance_id: id }, true);
+          }
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const account = typeof args.account === 'string' && args.account.trim() ? args.account.trim() : undefined;
+          const chat = typeof args.chat === 'string' && args.chat.trim() ? args.chat.trim() : undefined;
+
+          if (!dbRate(id, chat)) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=rate_limited`);
+            return jsonTextResult({ ok: false, error: 'rate_limited', instance_id: id }, true);
+          }
+
+          const argv: string[] = [];
+          if (account) argv.push('--account', account);
+          let command: 'chats' | 'messages' | 'search' | 'contacts' | 'members';
+
+          if (toolName === 'woc_list_chats') {
+            command = 'chats';
+            argv.push('--limit', String(clampNumber(args.limit, 50, 200)));
+            if (typeof args.before_sort_ts === 'number') argv.push('--before-sort-ts', String(args.before_sort_ts));
+            if (args.unread_only === true) argv.push('--unread-only');
+            if (args.include_hidden === true) argv.push('--include-hidden');
+          } else if (toolName === 'woc_get_messages') {
+            if (!chat) return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'chat is required' }, true);
+            command = 'messages';
+            argv.push(chat, '--limit', String(clampNumber(args.limit, 50, 200)));
+            if (typeof args.before_local_id === 'number') argv.push('--before-local-id', String(args.before_local_id));
+            if (typeof args.after_local_id === 'number') argv.push('--after-local-id', String(args.after_local_id));
+          } else if (toolName === 'woc_search_messages') {
+            const query = typeof args.query === 'string' ? args.query.trim() : '';
+            if (query.length < 2) {
+              return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'query needs at least 2 characters' }, true);
+            }
+            command = 'search';
+            argv.push(query, '--limit', String(clampNumber(args.limit, 20, 50)));
+            if (chat) argv.push('--chat', chat);
+            if (typeof args.since === 'number') argv.push('--since', String(args.since));
+          } else if (toolName === 'woc_list_contacts') {
+            const query = typeof args.query === 'string' ? args.query.trim() : '';
+            if (query.length < 2) {
+              return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'query needs at least 2 characters' }, true);
+            }
+            command = 'contacts';
+            argv.push(query, '--limit', String(clampNumber(args.limit, 20, 50)));
+          } else {
+            if (!chat) return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'chat is required' }, true);
+            command = 'members';
+            argv.push(chat);
+          }
+
+          let res = await msgdbQuery(inst, command, argv);
+          if (res.ok) res = capDbResponse(res);
+          auditDb(toolName, inst.id, chat, res, state.now() - t0);
+          return jsonTextResult(res, !res.ok);
         }
 
         // ---------- Controlled write tools (gated by MCP_ALLOW_WRITE=1) ----------
@@ -3480,9 +3767,13 @@ export function parseEditorMaxDiffEnv(raw: string | undefined): number | undefin
   return n <= MAX_EDITOR_MAX_DIFF_PIXELS ? n : 'invalid';
 }
 
-export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boolean; allowWrite: boolean; allowAutoSend: boolean } {
+export function registerMcp(
+  app: FastifyInstance,
+  deps: McpDeps,
+): { enabled: boolean; allowWrite: boolean; allowAutoSend: boolean; allowDbRead: boolean } {
   const token = (deps.authToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
   const allowWrite = deps.allowWrite !== undefined ? deps.allowWrite === true : process.env.MCP_ALLOW_WRITE === '1';
+  const allowDbRead = deps.allowDbRead !== undefined ? deps.allowDbRead === true : process.env.MCP_ALLOW_DB_READ === '1';
   // Auto-send is a second switch: it can never be on while write tools are off.
   const allowAutoSend =
     allowWrite &&
@@ -3491,7 +3782,7 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
 
   if (!token) {
     log('[mcp] disabled (MCP_AUTH_TOKEN not set)');
-    return { enabled: false, allowWrite: false, allowAutoSend: false };
+    return { enabled: false, allowWrite: false, allowAutoSend: false, allowDbRead: false };
   }
 
   const now = deps.now ?? (() => Date.now());
@@ -3513,6 +3804,7 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
     .filter((r) => r.startsWith('/') && !r.split('/').includes('..'));
   const state: McpRuntimeState = {
     allowWrite,
+    allowDbRead,
     allowAutoSend,
     videoPathRoots: videoPathRoots.length > 0 ? videoPathRoots : ['/config/Desktop', '/config/.woc-mcp'],
     videoStore: new VideoTokenStore({ ttlMs: deps.videoTokenTtlMs, now }),
@@ -3520,6 +3812,7 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
     confirmFocusCheck,
     draftStore: new DraftStore({ ttlMs: deps.draftTtlMs, now }),
     rateLimiter: new WriteRateLimiter(deps.rateLimits, now),
+    dbRate: new Map(),
     now,
   };
 
@@ -3607,9 +3900,9 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
   });
 
   log(
-    `[mcp] Streamable HTTP endpoint enabled at POST /mcp (allowWrite=${allowWrite}, allowAutoSend=${allowAutoSend}` +
+    `[mcp] Streamable HTTP endpoint enabled at POST /mcp (allowWrite=${allowWrite}, allowAutoSend=${allowAutoSend}, allowDbRead=${allowDbRead}` +
       (allowWrite ? `, editorMaxDiffPixels=${editorMaxDiffPixels}, confirmFocusCheck=${confirmFocusCheck}` : '') +
       ')',
   );
-  return { enabled: true, allowWrite, allowAutoSend };
+  return { enabled: true, allowWrite, allowAutoSend, allowDbRead };
 }

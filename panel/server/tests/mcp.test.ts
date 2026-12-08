@@ -33,6 +33,7 @@ import {
   type ScrollOptions,
   type SessionFingerprint,
   type VideoSendOptions,
+  detectPaneFromStrip,
   VideoSendError,
 } from '../src/mcp-desktop.js';
 import type { RuntimeState } from '../src/docker.js';
@@ -2747,4 +2748,62 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
   } finally {
     await srv.close();
   }
+});
+
+test('db tools are hidden unless MCP_ALLOW_DB_READ=1 and respect MCP_DB_INSTANCES', async () => {
+  const rpcFor = (url: string) => async (id: number, method: string, params?: Record<string, unknown>) => {
+    const res = await rawHttp(`${url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
+    });
+    assert.equal(res.status, 200, `Expected 200 for ${method}, got ${res.status}: ${res.body}`);
+    return JSON.parse(res.body);
+  };
+
+  const off = await buildMockMcpServer({ allowDbRead: false });
+  try {
+    const rpc = rpcFor(off.url);
+    const names = (await rpc(1, 'tools/list')).result.tools.map((t: any) => t.name);
+    assert.ok(!names.includes('woc_list_chats'), 'db tools must not be listed when the switch is off');
+    const call = await rpc(2, 'tools/call', { name: 'woc_list_chats', arguments: { instance_id: RUNNING_INST.id } });
+    assert.equal(JSON.parse(call.result.content[0].text).error, 'unknown_tool');
+  } finally {
+    await off.close();
+  }
+
+  const prev = process.env.MCP_DB_INSTANCES;
+  process.env.MCP_DB_INSTANCES = 'some-other-instance';
+  const on = await buildMockMcpServer({ allowDbRead: true });
+  try {
+    const rpc = rpcFor(on.url);
+    const names = (await rpc(1, 'tools/list')).result.tools.map((t: any) => t.name);
+    assert.ok(names.includes('woc_list_chats'));
+    const call = await rpc(2, 'tools/call', { name: 'woc_list_chats', arguments: { instance_id: RUNNING_INST.id } });
+    assert.equal(JSON.parse(call.result.content[0].text).error, 'instance_forbidden');
+  } finally {
+    if (prev === undefined) delete process.env.MCP_DB_INSTANCES;
+    else process.env.MCP_DB_INSTANCES = prev;
+    await on.close();
+  }
+});
+
+test('detectPaneFromStrip finds the list/chat separator from a vertical edge', () => {
+  const w = 120;
+  const h = 80;
+  const gray = Buffer.alloc(w * h, 240);
+  for (let r = 0; r < h; r++) {
+    gray[r * w + 40] = 200;
+    for (let c = 41; c < w; c++) gray[r * w + c] = 250;
+  }
+  const hit = detectPaneFromStrip(gray, w, h, 1000);
+  assert.deepEqual(hit, { x: 1041, confidence: 1 });
+
+  const uniform = Buffer.alloc(w * h, 240);
+  assert.equal(detectPaneFromStrip(uniform, w, h, 1000), null);
+
+  // 只有几行有边的聊天内容不应被误判
+  const sparse = Buffer.alloc(w * h, 240);
+  for (let r = 0; r < 5; r++) sparse[r * w + 70] = 150;
+  assert.equal(detectPaneFromStrip(sparse, w, h, 0), null);
 });
