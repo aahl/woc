@@ -295,3 +295,80 @@ test('sync failures surface as woc/error and the stream closes after ten in a ro
     await shutdown(app, hub);
   }
 });
+
+test('slow consumer overflows its queue and the server closes the stream', async () => {
+  // 客户端先读完 hello 再在 TCP 层暂停；门打开后一次 poll 吐 200 条（~56KB > socket
+  // 高水位）：写入很快背压，队列堆到 3 条上限后溢出丢弃，第二次溢出服务端直接断开。
+  let go = false;
+  let chunks = 0;
+  let bytes = 0;
+  let closed = false;
+  let clientRes: any = null;
+  const events: Ev[] = [];
+  let closedResolve: () => void = () => {};
+  const closedPromise = new Promise<void>((resolve) => { closedResolve = resolve; });
+  const closedPromiseStart = () => {
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path: `/api/events?instance_id=inst1&chat=${CHAT}`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    }, (res) => {
+      clientRes = res;
+      res.setEncoding('utf8');
+      let buf = '';
+      res.on('data', (chunk: string) => {
+        chunks += 1;
+        bytes += chunk.length;
+        buf += chunk;
+        let idx: number;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const ev: Ev = {};
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event: ')) ev.event = line.slice(7);
+            else if (line.startsWith('data: ')) ev.data = JSON.parse(line.slice(6));
+          }
+          if (ev.event) events.push(ev);
+        }
+      });
+      res.on('end', () => { closed = true; closedResolve(); });
+      res.on('close', () => { closed = true; closedResolve(); });
+    });
+    req.on('error', () => { closed = true; closedResolve(); });
+    req.end();
+  };
+
+  const { app, hub, port, pollCount } = await build({
+    queueLimit: 3,
+    pollIntervalMs: 20,
+    fetchMessages: async (): Promise<WatchResult> => {
+      if (!go) return { ok: true, passphrase: true, chats: {}, messages: [] };
+      const messages = Array.from({ length: 200 }, (_, i) => message(i + 1));
+      return { ok: true, passphrase: true, chats: {}, messages };
+    },
+  });
+
+  closedPromiseStart();
+  await waitFor(() => events.length > 0, 2000, 'hello');
+  clientRes.pause(); // 慢消费者：读完 hello 就暂停读取
+  go = true;
+
+  const deadline = Date.now() + 4000;
+  while (!closed && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  if (!closed && clientRes) clientRes.resume(); // 服务端 end 卡在暂停的流上，冲一下
+  await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 1500))]);
+  assert.equal(closed, true, '服务端应在队列溢出后断开慢消费者');
+
+  // 内核 socket 缓冲能吞几百 KB，所以「溢出」发生在持续灌了多批之后——
+  // 断言的语义是：服务端主动断开慢消费者，并随之停表，而不是断言精确的丢弃条数。
+  assert.ok(events.some((e) => e.event === 'woc/message'), '断开前应有消息送达');
+  assert.ok(chunks > 0 && bytes > 0, '断开前应有数据写出');
+
+  const after = pollCount();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(pollCount(), after, '轮询必须在断开后停止');
+
+  await shutdown(app, hub);
+});;
