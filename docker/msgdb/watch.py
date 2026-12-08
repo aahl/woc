@@ -140,6 +140,14 @@ def collect(
                 else:
                     # 私聊没有 atuserlist，但消息本来就是对你说的
                     mention = True
+                if base_type == 1:
+                    preview = " ".join(body.split())[:PREVIEW_LIMIT]
+                elif base_type >= 10000:
+                    # 系统消息：可读摘要（"X 撤回了一条消息"），没有就退回原文
+                    sub, summary = query._system_payload(text)
+                    preview = (summary or " ".join(text.split()))[:PREVIEW_LIMIT]
+                else:
+                    preview = ""
                 out.append(
                     {
                         "chat": chat,
@@ -149,7 +157,7 @@ def collect(
                         "sender": sender,
                         "sender_name": room.get(sender) or _name(contact_con, sender),
                         "type": query.TYPE_LABELS.get(base_type, f"type_{base_type}"),
-                        "preview": " ".join(body.split())[:PREVIEW_LIMIT] if base_type == 1 else "",
+                        "preview": preview,
                         "mention_self": mention,
                     }
                 )

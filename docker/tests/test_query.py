@@ -114,9 +114,16 @@ def build(root: Path) -> None:
                 (2, 12, 49, 1, 1700000002, '<msg><appmsg><title>链接标题</title><url>https://x</url></appmsg></msg>', 0),
             ]
         else:
+            revoke_xml = (
+                '<?xml version="1.0"?><sysmsg type="revokemsg"><revokemsg>'
+                '<content>"小B群里的名字" 撤回了一条消息</content><revoketime>0</revoketime>'
+                "</revokemsg></sysmsg>"
+            )
             rows = [
                 (1, 21, 1, 2, 1700000001, "wxid_b:\n群消息", 0),
                 (2, 22, 1, 3, 1700000003, zstd("压缩正文".encode()), 4),
+                (3, 23, 10000, 2, 1700000004, zstd(revoke_xml.encode()), 4),
+                (4, 24, 10000, 1, 1700000005, "巴扎黑刚刚把你添加到通讯录，现在可以开始聊天了。", 0),
             ]
         con.executemany(f"INSERT INTO {table} VALUES(?,?,?,?,?,?,?)", rows)
     con.commit()
@@ -151,13 +158,21 @@ def main() -> int:
     assert texts[2]["text"] == "压缩正文", "zstd 没有解开"
     print("3. 群消息前缀、群昵称与 zstd ✓")
 
+    # 3b) 系统消息：sub_type、可读摘要、原文保留
+    assert texts[3]["type"] == "system" and texts[3]["sub_type"] == "revokemsg"
+    assert texts[3]["summary"] == '"小B群里的名字" 撤回了一条消息'
+    assert texts[3]["text"].startswith('<?xml'), "系统消息原文没有保留"
+    assert texts[4]["type"] == "system" and texts[4]["sub_type"] is None
+    assert texts[4]["text"] == "巴扎黑刚刚把你添加到通讯录，现在可以开始聊天了。"
+    print("3b. 系统消息 sub_type 与摘要 ✓")
+
     # 4) 分页游标
     page = reader.get_messages(GROUP, limit=1)
-    assert page["has_more"] is True and page["next_before_local_id"] == 2
+    assert page["has_more"] is True and page["next_before_local_id"] == 4
     older = reader.get_messages(GROUP, limit=10, before_local_id=page["next_before_local_id"])
-    assert [m["local_id"] for m in older["messages"]] == [1]
+    assert [m["local_id"] for m in older["messages"]] == [3, 2, 1]
     newer = reader.get_messages(GROUP, limit=10, after_local_id=1)
-    assert [m["local_id"] for m in newer["messages"]] == [2]
+    assert [m["local_id"] for m in newer["messages"]] == [4, 3, 2]
     print("4. 分页游标 ✓")
 
     # 5) 搜索

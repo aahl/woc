@@ -100,6 +100,22 @@ def _app_payload(text: str) -> dict:
     return out
 
 
+def _system_payload(text: str) -> tuple[str | None, str]:
+    """系统消息（local_type>=10000）最小解析。
+
+    实测两种形状：zstd XML `<sysmsg type="...">`（revokemsg 的 <content> 里已是
+    可读文案）；以及纯文本（好友通过验证等，没有 XML）。返回 (sub_type, 摘要)。
+    """
+    m = re.search(r'<sysmsg type="([^"]+)"', text)
+    if not m:
+        return None, " ".join(text.split())[:200]
+    cm = re.search(r"<content>(.*?)</content>", text, re.S)
+    summary = ""
+    if cm:
+        summary = re.sub(r"<!\[CDATA\[|\]\]>", "", cm.group(1)).strip()
+    return m.group(1), summary
+
+
 def decode_message(row: sqlite3.Row, is_group: bool) -> dict:
     """把一行消息解成 {type, text, sender, ...}。"""
     base_type = int(row["local_type"]) & 0xFFFFFFFF
@@ -128,6 +144,10 @@ def decode_message(row: sqlite3.Row, is_group: bool) -> dict:
     elif base_type == 49:
         item.update(_app_payload(text))
         item["text"] = body[:TEXT_LIMIT]
+    elif base_type >= 10000:
+        # 系统消息：原文保留（XML 或纯文本），另给 sub_type 与可读摘要
+        item["text"] = text[:TEXT_LIMIT]
+        item["sub_type"], item["summary"] = _system_payload(text)
     else:
         item["text"] = ""
     return item
