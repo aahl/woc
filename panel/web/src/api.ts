@@ -306,6 +306,13 @@ export interface MsgdbDbStatus {
   decrypted_at?: number | null;
 }
 
+export interface CaptureState {
+  phase: 'idle' | 'waiting_login' | 'hit' | 'validating' | 'done' | 'failed';
+  started_at?: number;
+  error?: string;
+  message?: string;
+}
+
 export interface MsgdbStatus {
   ok: boolean;
   error?: string;
@@ -432,6 +439,9 @@ export const api = {
     }),
   msgdbSync: (id: string) => req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/sync`, { method: 'POST' }),
   msgdbForget: (id: string) => req<{ ok: boolean }>(`/api/admin/instances/${id}/msgdb/forget`, { method: 'POST' }),
+  msgdbCaptureStart: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'POST' }),
+  msgdbCapturePoll: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`),
+  msgdbCaptureCancel: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'DELETE' }),
 
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
   diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
-import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus } from '../api';
+import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus, type CaptureState } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
@@ -940,6 +940,7 @@ function MsgdbPanel({ inst, onClose }: { inst: InstanceWithStatus; onClose: () =
   const [busy, setBusy] = useState<'' | 'load' | 'key' | 'sync' | 'forget'>('load');
   const [err, setErr] = useState('');
   const [note, setNote] = useState('');
+  const [cap, setCap] = useState<CaptureState | null>(null);
 
   const load = async () => {
     setBusy('load');
@@ -957,6 +958,27 @@ function MsgdbPanel({ inst, onClose }: { inst: InstanceWithStatus; onClose: () =
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const capturing = !!cap && ['waiting_login', 'hit', 'validating'].includes(cap.phase);
+  useEffect(() => {
+    if (!cap || !['waiting_login', 'hit', 'validating'].includes(cap.phase)) return;
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.msgdbCapturePoll(inst.id);
+        setCap(next);
+        if (next.phase === 'done') {
+          setNote('授权完成');
+          void load();
+        } else if (next.phase === 'failed') {
+          setErr(next.message || next.error || '授权失败');
+        }
+      } catch (e: any) {
+        setErr(e.message || '轮询授权状态失败');
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cap?.phase]);
 
   const saveKey = async () => {
     setBusy('key');
@@ -987,6 +1009,36 @@ function MsgdbPanel({ inst, onClose }: { inst: InstanceWithStatus; onClose: () =
       setErr(e.message || '同步失败');
     } finally {
       setBusy('');
+    }
+  };
+
+  const startCapture = async () => {
+    if (
+      !window.confirm(
+        '开始授权会把调试器临时 attach 到微信进程（个别版本会让客户端崩溃），并需要你在桌面里退出登录再重新登录。继续？',
+      )
+    )
+      return;
+    setBusy('key');
+    setErr('');
+    setNote('');
+    try {
+      const st = await api.msgdbCaptureStart(inst.id);
+      setCap(st);
+      if (st.phase === 'failed') setErr(st.message || st.error || '授权启动失败');
+    } catch (e: any) {
+      setErr(e.message || '授权启动失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const cancelCapture = async () => {
+    try {
+      setCap(await api.msgdbCaptureCancel(inst.id));
+      setNote('已取消授权');
+    } catch (e: any) {
+      setErr(e.message || '取消失败');
     }
   };
 
@@ -1033,6 +1085,29 @@ function MsgdbPanel({ inst, onClose }: { inst: InstanceWithStatus; onClose: () =
             </ul>
           </div>
         )}
+
+        <div style={{ marginTop: 12, display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button className="btn" onClick={startCapture} disabled={busy !== '' || capturing}>
+            开始授权（capture）
+          </button>
+          {capturing && (
+            <button className="btn" onClick={cancelCapture}>
+              取消
+            </button>
+          )}
+          {cap && cap.phase !== 'idle' && (
+            <span className="muted small">
+              {cap.phase === 'waiting_login' && '等待登录：请在桌面里退出微信再重新登录'}
+              {cap.phase === 'hit' && '已命中，正在校验…'}
+              {cap.phase === 'validating' && '校验中…'}
+              {cap.phase === 'done' && '授权完成'}
+              {cap.phase === 'failed' && (cap.message || cap.error || '授权失败')}
+            </span>
+          )}
+        </div>
+        <div className="muted small" style={{ marginTop: 6 }}>
+          capture 只对断点表里登记过的版本可用；不在表里或客户端被 attach 搞崩时，用下面的手动粘贴。
+        </div>
 
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
           <input
