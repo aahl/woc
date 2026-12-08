@@ -14,6 +14,10 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev
+# capture 的 helper 用面板镜像启动（实例镜像不带 gdb、不加 SYS_PTRACE）。gdb 只在授权时用一次。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gdb \
+ && rm -rf /var/lib/apt/lists/*
 COPY server/ ./
 COPY --from=web /web/dist ./web-dist
 

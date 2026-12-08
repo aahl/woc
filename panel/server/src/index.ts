@@ -127,7 +127,7 @@ import {
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
-import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget } from './msgdb.js';
+import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel } from './msgdb.js';
 import {
   captureInstanceScreenshot,
   captureSessionFingerprint,
@@ -1558,6 +1558,28 @@ app.post('/api/admin/instances/:id/msgdb/sync', async (req, reply) => {
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   return msgdbReply(reply, await msgdbSync(inst));
+});
+
+app.post('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const state = await msgdbCaptureStart(inst);
+  return state.phase === 'failed' ? reply.code(409).send(state) : state;
+});
+
+app.get('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbCapturePoll(inst);
+});
+
+app.delete('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbCaptureCancel(inst);
 });
 
 app.post('/api/admin/instances/:id/msgdb/forget', async (req, reply) => {

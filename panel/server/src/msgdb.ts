@@ -1,11 +1,13 @@
 // 读侧：实例内 `python3 -m msgdb` 的封装。只做编排（exec、超时、错误码），不碰聊天数据。
 // 口令永远不从 MCP 工具入参走，只经面板管理路由写进实例卷。
 
+import os from 'node:os';
 import type { Instance } from './store.js';
 import { dockerClient, execCreate } from './docker.js';
 
 const DEFAULT_TIMEOUT_MS = 20000;
 const SYNC_TIMEOUT_MS = Number(process.env.WOC_DB_SYNC_TIMEOUT_MS || 20000);
+const CAPTURE_TIMEOUT_MS = 600_000;
 
 export type MsgdbError = { ok: false; error: string; message?: string };
 
@@ -122,6 +124,219 @@ export async function msgdbForget(inst: Instance): Promise<MsgdbResult> {
     });
   });
   return { ok: true };
+}
+
+// ---------- capture：一次性 gdb 授权 ----------
+// helper 用面板镜像启动（里面有 gdb），共享实例的 pid 命名空间并临时拿 SYS_PTRACE；
+// 实例容器本身不加权限、不升级。命中后读 x1/x2，把 32 字节写进实例卷，由实例内的
+// `msgdb key verify --raw` 校验通过后才转正。
+
+export type CapturePhase = 'idle' | 'waiting_login' | 'hit' | 'validating' | 'done' | 'failed';
+
+export interface CaptureState {
+  phase: CapturePhase;
+  started_at?: number;
+  error?: string;
+  message?: string;
+}
+
+const captures = new Map<string, CaptureState>();
+
+const GDB_SCRIPT = `import gdb, os
+OFFSET = int(os.environ["OFFSET"], 0)
+inf = gdb.selected_inferior()
+base = None
+with open(f"/proc/{inf.pid}/maps") as fh:
+    for line in fh:
+        if line.rstrip().endswith("/wechat") and " 00000000 " in line:
+            base = int(line.split("-")[0], 16)
+            break
+if base is None:
+    print("capture: cannot find wechat base")
+    gdb.execute("detach")
+    gdb.execute("quit")
+else:
+    class Bp(gdb.Breakpoint):
+        def stop(self):
+            try:
+                x1 = int(gdb.parse_and_eval("$x1"))
+                x2 = int(gdb.parse_and_eval("$x2"))
+                if 0 < x2 <= 64:
+                    data = bytes(gdb.selected_inferior().read_memory(x1, x2))
+                    if len(data) == 32:
+                        with open("/config/.woc-msgdb/capture.raw", "wb") as out:
+                            out.write(data)
+            except Exception:
+                pass
+            try:
+                gdb.execute("detach")
+                gdb.execute("quit")
+            except Exception:
+                pass
+            return True
+    Bp(f"*{base + OFFSET}")
+    gdb.execute("continue")
+`;
+
+function helperName(instanceId: string): string {
+  return `woc-capture-${instanceId}`;
+}
+
+async function execShell(inst: Instance, script: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<{ code: number; out: string }> {
+  const c = dockerClient.getContainer(inst.containerName);
+  const exec = await execCreate(c, {
+    Cmd: ['sh', '-c', script],
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: false,
+    User: 'abc',
+  });
+  const stream = await exec.start({ hijack: true, stdin: false });
+  const out = await new Promise<string>((resolve, reject) => {
+    let text = '';
+    const timer = setTimeout(() => { stream.destroy(); resolve(text); }, timeoutMs);
+    dockerClient.modem.demuxStream(stream, { write: (b: Buffer) => { text += b.toString('utf8'); } } as any, { write: () => {} } as any);
+    stream.on('end', () => { clearTimeout(timer); resolve(text); });
+    stream.on('error', () => { clearTimeout(timer); resolve(text); });
+  });
+  const info = await exec.inspect().catch(() => null);
+  return { code: info?.ExitCode ?? -1, out: out.trim() };
+}
+
+async function panelImage(): Promise<string> {
+  // 允许用别的镜像跑 helper（比如临时验证用的带 gdb 镜像）；默认用面板自己的镜像。
+  if (process.env.WOC_CAPTURE_IMAGE) return process.env.WOC_CAPTURE_IMAGE;
+  const self = dockerClient.getContainer(os.hostname());
+  const info = await self.inspect();
+  return info.Config.Image;
+}
+
+async function removeHelper(instanceId: string): Promise<void> {
+  await dockerClient.getContainer(helperName(instanceId)).remove({ force: true }).catch(() => {});
+}
+
+async function helperLogs(instanceId: string): Promise<string> {
+  try {
+    const c = dockerClient.getContainer(helperName(instanceId));
+    const buf = (await c.logs({ stdout: true, stderr: true, tail: 20 })) as Buffer;
+    return buf.toString('utf8').replace(/\u0001|\u0002/g, '').trim().slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
+export function msgdbCaptureState(inst: Instance): CaptureState {
+  return captures.get(inst.id) ?? { phase: 'idle' };
+}
+
+export async function msgdbCaptureStart(inst: Instance): Promise<CaptureState> {
+  const current = captures.get(inst.id);
+  if (current && ['waiting_login', 'hit', 'validating'].includes(current.phase)) return current;
+
+  const version = (await execShell(inst, 'cat /config/wechat/.woc-version 2>/dev/null')).out.trim();
+  const arch = (await execShell(inst, 'uname -m')).out.trim();
+  if (!version) {
+    return { phase: 'failed', error: 'capture_unsupported', message: '读不到微信版本（/config/wechat/.woc-version）' };
+  }
+  const site = await runMsgdb(inst, ['sites', '--version', version, '--arch', arch]);
+  if (!site.ok) {
+    const state: CaptureState = {
+      phase: 'failed',
+      error: 'capture_unsupported',
+      message: `版本 ${version}/${arch} 不在断点表；请改用粘贴口令`,
+    };
+    captures.set(inst.id, state);
+    return state;
+  }
+
+  await removeHelper(inst.id);
+  const image = await panelImage();
+  const script = [
+    'pid=""; for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null)" = "wechat" ] && { pid=${d#/proc/}; break; }; done; [ -n "$pid" ] || { echo "wechat not running"; exit 2; }',
+    "cat > /tmp/cap.py <<'PY'",
+    GDB_SCRIPT.trimEnd(),
+    'PY',
+    'gdb -q -nx -batch -p "$pid" -x /tmp/cap.py',
+    'chown "${PUID:-1000}:${PGID:-1000}" /config/.woc-msgdb/capture.raw 2>/dev/null || true',
+  ].join('\n');
+  const helper = await dockerClient.createContainer({
+    name: helperName(inst.id),
+    Image: image,
+    Entrypoint: ['sh', '-c'],
+    Cmd: [script],
+    Env: [`OFFSET=${Number(site.offset)}`, `PUID=${process.env.PUID || '1000'}`, `PGID=${process.env.PGID || '1000'}`],
+    HostConfig: {
+      PidMode: `container:${inst.containerName}`,
+      CapAdd: ['SYS_PTRACE'],
+      VolumesFrom: [inst.containerName],
+      NetworkMode: 'none',
+    },
+  } as any);
+  await helper.start();
+  const state: CaptureState = { phase: 'waiting_login', started_at: Date.now() };
+  captures.set(inst.id, state);
+  return state;
+}
+
+export async function msgdbCapturePoll(inst: Instance): Promise<CaptureState> {
+  const state = captures.get(inst.id);
+  if (!state || state.phase === 'idle' || state.phase === 'done' || state.phase === 'failed') {
+    return state ?? { phase: 'idle' };
+  }
+
+  if (state.started_at && Date.now() - state.started_at > CAPTURE_TIMEOUT_MS) {
+    await removeHelper(inst.id);
+    const failed: CaptureState = { phase: 'failed', error: 'capture_timeout', message: '600 秒内没有完成登录' };
+    captures.set(inst.id, failed);
+    return failed;
+  }
+
+  const raw = await execShell(inst, 'test -s /config/.woc-msgdb/capture.raw && echo yes || echo no');
+  if (raw.out === 'yes') {
+    state.phase = 'validating';
+    captures.set(inst.id, state);
+    const check = await runMsgdb(inst, ['key', 'verify', '--raw', '/config/.woc-msgdb/capture.raw']);
+    await execShell(inst, 'rm -f /config/.woc-msgdb/capture.raw');
+    await removeHelper(inst.id);
+    if (check.ok) {
+      const done: CaptureState = { phase: 'done', started_at: state.started_at };
+      captures.set(inst.id, done);
+      return done;
+    }
+    const failed: CaptureState = {
+      phase: 'failed',
+      error: (check as any).error || 'key_invalid',
+      message: (check as any).message || '捕获到的口令没有通过首页校验',
+    };
+    captures.set(inst.id, failed);
+    return failed;
+  }
+
+  const helper = dockerClient.getContainer(helperName(inst.id));
+  const info = await helper.inspect().catch(() => null);
+  if (!info || !info.State?.Running) {
+    const logs = await helperLogs(inst.id);
+    await removeHelper(inst.id);
+    const noGdb = /gdb: (not found|command not found)/i.test(logs);
+    const failed: CaptureState = {
+      phase: 'failed',
+      error: noGdb ? 'capture_unsupported' : 'capture_crashed_client',
+      message: noGdb ? 'helper 镜像里没有 gdb（面板镜像需要重建）' : logs || '调试器退出但没有捕获到口令；客户端可能被 attach 搞崩了',
+    };
+    captures.set(inst.id, failed);
+    return failed;
+  }
+
+  state.phase = 'hit';
+  captures.set(inst.id, state);
+  return state;
+}
+
+export async function msgdbCaptureCancel(inst: Instance): Promise<CaptureState> {
+  await removeHelper(inst.id);
+  await execShell(inst, 'rm -f /config/.woc-msgdb/capture.raw');
+  captures.delete(inst.id);
+  return { phase: 'idle' };
 }
 
 /** 查询：把 CLI 子命令的结果原样返回（MCP 工具与面板共用）。 */
