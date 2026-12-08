@@ -1051,13 +1051,17 @@ export function computeHeaderRegion(
   win: WechatWindowRect,
   displayWidth: number,
   displayHeight: number,
+  detectedPaneLeft?: number | null,
 ): ScreenshotCrop | null {
   if (win.width < 480 || win.height < 300) return null;
   const wide = win.width >= 900;
-  // 侧栏（图标栏 66 + 会话列表）随窗口宽度变化：1836→323、1320→301、588→227，用下面这条折线拟合。
-  const sidebarOffset = wide
-    ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
-    : Math.round(win.width * 0.32);
+  // 优先用分隔线检测到的实际边界；检测失败时退回按窗口宽度拟合的折线。
+  const sidebarOffset =
+    wide && detectedPaneLeft != null && Number.isFinite(detectedPaneLeft)
+      ? Math.max(0, Math.round(detectedPaneLeft - win.x))
+      : wide
+        ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
+        : Math.round(win.width * 0.32);
   const rawX = win.x + sidebarOffset;
   const rawY = win.y + (wide ? 44 : 12);
   const maxRight = Math.min(displayWidth, win.x + win.width - 140);
@@ -1081,12 +1085,16 @@ export function computeEditorRegion(
   win: WechatWindowRect,
   displayWidth: number,
   displayHeight: number,
+  detectedPaneLeft?: number | null,
 ): ScreenshotCrop | null {
   if (win.width < 480 || win.height < 300) return null;
   const wide = win.width >= 900;
-  const sidebarOffset = wide
-    ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
-    : Math.round(win.width * 0.32);
+  const sidebarOffset =
+    wide && detectedPaneLeft != null && Number.isFinite(detectedPaneLeft)
+      ? Math.max(0, Math.round(detectedPaneLeft - win.x))
+      : wide
+        ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
+        : Math.round(win.width * 0.32);
   const rawX = win.x + sidebarOffset;
   const rawY = win.y + win.height - 142;
   const rawW = Math.max(120, Math.min(displayWidth, win.x + win.width - 20) - rawX);
@@ -1269,59 +1277,177 @@ const FINGERPRINT_CAPTURE_SCRIPT = [
   'exec ffmpeg -loglevel error -draw_mouse 0 -f x11grab -video_size "${sw}x${sh}" -i "${display}+0,0" -vframes 1 -filter_complex "$fc" -map "[out]" -f rawvideo -pix_fmt gray -',
 ].join('\n');
 
+const PANE_STRIP_SCRIPT = [
+  'set -eu',
+  'display="$1"; w="$2"; h="$3"; x="$4"; y="$5"',
+  'export DISPLAY="$display"',
+  'command -v ffmpeg >/dev/null 2>&1 || { echo "实例镜像里没有 ffmpeg，请先升级实例" >&2; exit 127; }',
+  'exec ffmpeg -loglevel error -draw_mouse 0 -f x11grab -video_size "${w}x${h}" -i "${display}+${x},${y}" -vframes 1 -f rawvideo -pix_fmt gray -',
+].join('\n');
+
+export interface PaneEdgeDetection {
+  x: number;
+  confidence: number;
+}
+
+// 找会话列表与聊天区之间的竖边界：统计每一列「左右相邻像素差 >= 8」在整条高度上的覆盖率。
+// 分隔线（和它旁边的滚动条）贯穿全部行，聊天里的图片/卡片边通常只覆盖局部行。
+// 将覆盖率 >= 95% 的相邻列合并成簇，取离「按宽度估算的位置」最近的一簇的右边缘，避免选中滚动条。
+export function detectPaneFromStrip(
+  gray: Buffer,
+  width: number,
+  height: number,
+  x0: number,
+  expectedX?: number,
+): PaneEdgeDetection | null {
+  if (width < 8 || height < 20 || gray.length !== width * height) return null;
+  const scores = new Float64Array(width);
+  for (let c = 2; c < width - 2; c++) {
+    let hits = 0;
+    for (let r = 0; r < height; r++) {
+      const i = r * width + c;
+      const edge = Math.abs(gray[i] - gray[i - 1]) + Math.abs(gray[i + 1] - gray[i]);
+      if (edge >= 8) hits++;
+    }
+    scores[c] = hits / height;
+  }
+
+  const clusters: Array<{ start: number; end: number; score: number }> = [];
+  let cur: { start: number; end: number; score: number } | null = null;
+  for (let c = 2; c < width - 2; c++) {
+    if (scores[c] >= 0.95) {
+      if (cur && c - cur.end <= 8) {
+        cur.end = c;
+        cur.score = Math.max(cur.score, scores[c]);
+      } else {
+        if (cur) clusters.push(cur);
+        cur = { start: c, end: c, score: scores[c] };
+      }
+    }
+  }
+  if (cur) clusters.push(cur);
+  if (clusters.length === 0) return null;
+
+  let chosen = clusters[0];
+  if (expectedX !== undefined && Number.isFinite(expectedX)) {
+    let bestDist = Infinity;
+    for (const cl of clusters) {
+      const center = x0 + (cl.start + cl.end) / 2;
+      const dist = Math.abs(center - expectedX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        chosen = cl;
+      }
+    }
+    if (bestDist > 120) return null;
+  } else {
+    for (const cl of clusters) if (cl.score > chosen.score) chosen = cl;
+  }
+  return { x: x0 + chosen.end, confidence: Number(chosen.score.toFixed(3)) };
+}
+
+async function detectChatPaneLeft(inst: Instance, winInfo: WechatWindowInfo): Promise<PaneEdgeDetection | null> {
+  const win = winInfo.wechatWindow;
+  if (!win || win.width < 900) return null;
+  const x0 = Math.max(0, win.x + Math.round(win.width * 0.08));
+  const x1 = Math.min(winInfo.displayWidth, win.x + Math.round(win.width * 0.55));
+  // 取标题栏以下、输入框以上的整段：分隔线在这里贯穿全部行。
+  const y0 = Math.max(0, win.y + 80);
+  const y1 = Math.min(winInfo.displayHeight, win.y + win.height - 160);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < 80 || h < 100) return null;
+  const gray = await execCaptureBuffer(
+    inst,
+    ['bash', '-c', PANE_STRIP_SCRIPT, 'woc-pane', winInfo.display, String(w), String(h), String(x0), String(y0)],
+    'abc',
+    5000,
+    w * h + 4096,
+    '分隔线探测',
+  ).catch(() => null);
+  if (!gray || gray.length !== w * h) return null;
+  const expectedRel = 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)));
+  const detected = detectPaneFromStrip(gray, w, h, x0, win.x + expectedRel);
+  if (!detected) return null;
+  const rel = detected.x - win.x;
+  if (rel < win.width * 0.12 || rel > win.width * 0.55) return null;
+  return detected;
+}
+
 export async function captureSessionFingerprint(inst: Instance): Promise<SessionFingerprint> {
   const winInfo = await wechatWindowInfo(inst);
   if (!winInfo.wechatWindow) {
     throw new Error('未找到可见的微信主窗口，无法采集会话指纹');
   }
-  const headerRegion = computeHeaderRegion(
+  if (!/^:[0-9]+(\.[0-9]+)?$/.test(winInfo.display)) {
+    throw new Error('实例 DISPLAY 名称非法');
+  }
+
+  const captureRegions = async (h: ScreenshotCrop, e: ScreenshotCrop) => {
+    const stride = Math.max(h.width, e.width);
+    const expectedTotalBytes = stride * (h.height + e.height);
+    const combined = await execCaptureBuffer(
+      inst,
+      [
+        'bash',
+        '-c',
+        FINGERPRINT_CAPTURE_SCRIPT,
+        'woc-fingerprint',
+        winInfo.display,
+        String(winInfo.displayWidth),
+        String(winInfo.displayHeight),
+        String(h.x),
+        String(h.y),
+        String(h.width),
+        String(h.height),
+        String(e.x),
+        String(e.y),
+        String(e.width),
+        String(e.height),
+        String(stride),
+      ],
+      'abc',
+      8000,
+      expectedTotalBytes + 4096,
+    );
+    if (combined.length !== expectedTotalBytes) {
+      throw new Error(`会话指纹原始字节数异常：期望 ${expectedTotalBytes}，实际 ${combined.length}`);
+    }
+    return {
+      headerGray: extractGrayRows(combined, stride, 0, h.width, h.height),
+      editorGray: extractGrayRows(combined, stride, h.height, e.width, e.height),
+    };
+  };
+
+  // 侧栏被拖宽/窗口缩放后，宽度公式会失效；先找实际分隔线，失败或标题区没墨迹再回退公式。
+  const pane = await detectChatPaneLeft(inst, winInfo);
+  let headerRegion = computeHeaderRegion(
     winInfo.wechatWindow,
     winInfo.displayWidth,
     winInfo.displayHeight,
+    pane?.x ?? null,
   );
-  const editorRegion = computeEditorRegion(
+  let editorRegion = computeEditorRegion(
     winInfo.wechatWindow,
     winInfo.displayWidth,
     winInfo.displayHeight,
+    pane?.x ?? null,
   );
   if (!headerRegion || !editorRegion) {
     throw new Error('微信主窗口尺寸过小或不可见，无法安全定位会话标题栏与输入区');
   }
-  if (!/^:[0-9]+(\.[0-9]+)?$/.test(winInfo.display)) {
-    throw new Error('实例 DISPLAY 名称非法');
+
+  let captured = await captureRegions(headerRegion, editorRegion);
+  let headerInk = countHeaderInkPixels(captured.headerGray);
+  if (pane && headerInk.inkPixels < MIN_HEADER_INK_PIXELS) {
+    headerRegion = computeHeaderRegion(winInfo.wechatWindow, winInfo.displayWidth, winInfo.displayHeight, null)!;
+    editorRegion = computeEditorRegion(winInfo.wechatWindow, winInfo.displayWidth, winInfo.displayHeight, null)!;
+    captured = await captureRegions(headerRegion, editorRegion);
+    headerInk = countHeaderInkPixels(captured.headerGray);
   }
-  const stride = Math.max(headerRegion.width, editorRegion.width);
-  const expectedTotalBytes = stride * (headerRegion.height + editorRegion.height);
-  const combined = await execCaptureBuffer(
-    inst,
-    [
-      'bash',
-      '-c',
-      FINGERPRINT_CAPTURE_SCRIPT,
-      'woc-fingerprint',
-      winInfo.display,
-      String(winInfo.displayWidth),
-      String(winInfo.displayHeight),
-      String(headerRegion.x),
-      String(headerRegion.y),
-      String(headerRegion.width),
-      String(headerRegion.height),
-      String(editorRegion.x),
-      String(editorRegion.y),
-      String(editorRegion.width),
-      String(editorRegion.height),
-      String(stride),
-    ],
-    'abc',
-    8000,
-    expectedTotalBytes + 4096,
-  );
-  if (combined.length !== expectedTotalBytes) {
-    throw new Error(`会话指纹原始字节数异常：期望 ${expectedTotalBytes}，实际 ${combined.length}`);
-  }
-  const headerGray = extractGrayRows(combined, stride, 0, headerRegion.width, headerRegion.height);
-  const editorGray = extractGrayRows(combined, stride, headerRegion.height, editorRegion.width, editorRegion.height);
-  const { bg: headerBg, inkPixels: headerInkPixels } = countHeaderInkPixels(headerGray);
+  const headerGray = captured.headerGray;
+  const editorGray = captured.editorGray;
+  const { bg: headerBg, inkPixels: headerInkPixels } = headerInk;
   const headerDigest = computeHeaderDigest(headerGray, headerRegion.width, headerRegion.height);
   const digest = createHash('sha256')
     .update(headerGray)
