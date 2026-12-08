@@ -757,7 +757,7 @@ export const MCP_WRITE_TOOLS: Tool[] = [
   {
     name: 'woc_send_video',
     description:
-      'WeChat instances only. EXPERIMENTAL auto-send video (requires MCP_ALLOW_WRITE=1 AND MCP_ALLOW_AUTO_SEND=1; not listed otherwise). Pins expected_header_digest, then dispatches one video file that ALREADY exists inside the instance (path under /config/Desktop or /config/.woc-mcp, <= 100 MiB) using the selected mechanism. mechanism="drag" uses the built-in GTK3 drag source + xdotool and is intended to produce a playable video message; "dialog" drives the attachment file dialog (usually a FILE CARD, useful for calibration); "clipboard" pastes a file URI (experimental). None of the three can prove WeChat accepted or uploaded the file: a successful call returns dispatched=true and a post-action screenshot, never sent=true. No retry.',
+      'WeChat instances only. EXPERIMENTAL auto-send video (requires MCP_ALLOW_WRITE=1 AND MCP_ALLOW_AUTO_SEND=1; not listed otherwise). Pins expected_header_digest, then dispatches one video file that ALREADY exists inside the instance (path under /config/Desktop or /config/.woc-mcp, <= 100 MiB) using the selected mechanism. mechanism="drag" uses the built-in GTK3 drag source + xdotool, then presses Return once (WeChat stages the dropped video in the composer first) and is intended to produce a playable video message; "dialog" drives the attachment file dialog (usually a FILE CARD, useful for calibration); "clipboard" pastes a file URI (experimental). None of the three can prove WeChat accepted or uploaded the file: a successful call returns dispatched=true and a post-action screenshot, never sent=true. No retry.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3051,6 +3051,10 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
                 return jsonTextResult({ ...human, dispatched: false });
               }
 
+              // 拖拽会把视频先放进输入区再等回车；先清掉可能残留的文字，避免连它一起发出去。
+              if (mechanism === 'drag' && deps.clearInputInInstance) {
+                await deps.clearInputInInstance(inst);
+              }
               state.draftStore.invalidateInstance(inst.id);
               const result = await dispatchVideo(inst, {
                 path: filePath,

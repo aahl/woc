@@ -10,6 +10,7 @@ import urllib.parse
 import gi
 
 gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 GLib.set_prgname('woc-drag-source')
@@ -22,10 +23,14 @@ path = sys.argv[1]
 uri = 'file://' + urllib.parse.quote(path, safe='/')
 
 win = Gtk.Window(title='woc-drag-source')
-win.set_default_size(96, 96)
+win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+win.set_skip_taskbar_hint(True)
 win.set_keep_above(True)
-win.move(8, 8)
 win.set_accept_focus(False)
+win.set_resizable(False)
+win.set_size_request(96, 96)
+win.set_default_size(96, 96)
+win.move(8, 8)
 
 box = Gtk.EventBox()
 label = Gtk.Label(label='拖到微信')

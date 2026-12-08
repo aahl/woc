@@ -763,7 +763,10 @@ export const VIDEO_SEND_SCRIPT = [
   '  done',
   '  [ -n "$wid" ] || { echo "drag_source_not_found" >&2; exit 41; }',
   '  xdotool windowmove "$wid" 8 8 2>/dev/null || true',
+  '  xdotool windowsize "$wid" 96 96 2>/dev/null || true',
+  '  sleep 0.1',
   '  eval "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null | grep -E \'^(X|Y|WIDTH|HEIGHT)=[0-9]+$\')"',
+  '  if [ "${WIDTH:-0}" -gt 200 ] || [ "${HEIGHT:-0}" -gt 200 ]; then echo "drag_source_too_large ${WIDTH}x${HEIGHT}" >&2; exit 42; fi',
   '  cx=$((X + WIDTH / 2)); cy=$((Y + HEIGHT / 2))',
   '  xdotool mousemove "$cx" "$cy"; sleep 0.08',
   '  xdotool mousedown 1',
@@ -779,6 +782,10 @@ export const VIDEO_SEND_SCRIPT = [
   '  kill "$dpid" 2>/dev/null || true',
   '  trap - EXIT',
   '  restore_pointer',
+  // 微信把拖入的视频先放进输入区（待发送）；必须再按一次回车才会发出
+  '  xdotool windowactivate --sync "$win" 2>/dev/null || true',
+  '  sleep 0.6',
+  '  xdotool key --clearmodifiers Return',
   '  echo "STAGE\tdrag_dispatched"',
   '  exit 0',
   'fi',
@@ -942,22 +949,27 @@ export interface FingerprintComparison {
   editorCheck: EditorCheckMetrics;
 }
 
-// 基于微信 Linux 4.1.1.8 实测布局计算当前会话标题核心裁剪区（1836x884 下精确为 {x:355,y:12,w:280,h:44}）：
-// 左侧栏分隔线在 x=352，x=355 留出 3px 安全间隔，标题文字实测落在相对 (14,22)..(109,37)。
+// 基于微信 Linux 4.1.13.29 实测布局计算当前会话标题核心裁剪区（1836x884 下为 {x:323,y:44,w:280,h:34}）：
+// 会话列表与聊天区分隔线在 x≈322，标题文字实测落在绝对 (330,52)..(410,72)；旧版 4.1.1.8 是 {x:355,y:12}，
+// 换版本时需要重新实测——区域对不上会表现为 header_blank 或摘要变化，而不是误发。
 export function computeHeaderRegion(
   win: WechatWindowRect,
   displayWidth: number,
   displayHeight: number,
 ): ScreenshotCrop | null {
   if (win.width < 480 || win.height < 300) return null;
-  const sidebarOffset = win.width >= 900 ? 355 : Math.round(win.width * 0.32);
+  const wide = win.width >= 900;
+  // 侧栏（图标栏 66 + 会话列表）随窗口宽度变化：1836→323、1320→301、588→227，用下面这条折线拟合。
+  const sidebarOffset = wide
+    ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
+    : Math.round(win.width * 0.32);
   const rawX = win.x + sidebarOffset;
-  const rawY = win.y + 12;
+  const rawY = win.y + (wide ? 44 : 12);
   const maxRight = Math.min(displayWidth, win.x + win.width - 140);
   const availW = maxRight - rawX;
   if (availW < 80) return null;
   const rawW = Math.min(280, Math.max(120, availW));
-  const rawH = Math.min(44, Math.max(24, Math.round(win.height * 0.06)));
+  const rawH = wide ? 34 : Math.min(44, Math.max(24, Math.round(win.height * 0.06)));
   if (rawW < 80 || rawH < 16) return null;
   const clamped = clampScreenshotCrop(
     { x: rawX, y: rawY, width: rawW, height: rawH },
@@ -968,14 +980,18 @@ export function computeHeaderRegion(
   return clamped;
 }
 
-// 基于微信 Linux 4.1.1.8 实测布局计算输入编辑区裁剪区（位于工具栏下方、底部「发送(S)」按钮行上方）。
+// 基于微信 Linux 4.1.13.29 实测布局计算输入编辑区裁剪区（位于工具栏下方、底部「发送(S)」按钮行上方）。
+// 左侧从聊天区分隔线 323 开始，避免把会话列表的像素算进来（列表来新消息会变化）。
 export function computeEditorRegion(
   win: WechatWindowRect,
   displayWidth: number,
   displayHeight: number,
 ): ScreenshotCrop | null {
   if (win.width < 480 || win.height < 300) return null;
-  const sidebarOffset = win.width >= 900 ? 355 : Math.round(win.width * 0.32);
+  const wide = win.width >= 900;
+  const sidebarOffset = wide
+    ? 66 + Math.min(257, Math.max(161, Math.round(win.width * 0.135 + 57)))
+    : Math.round(win.width * 0.32);
   const rawX = win.x + sidebarOffset;
   const rawY = win.y + win.height - 142;
   const rawW = Math.max(120, Math.min(displayWidth, win.x + win.width - 20) - rawX);

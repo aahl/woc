@@ -765,8 +765,8 @@ function makeTestFingerprint(opts: {
   };
   const headerRegion = computeHeaderRegion(wechatWindow, displayWidth, displayHeight)!;
   const editorRegion = computeEditorRegion(wechatWindow, displayWidth, displayHeight)!;
-  const headerSize = headerRegion.width * headerRegion.height; // 280*44 = 12320
-  const editorSize = editorRegion.width * editorRegion.height; // native 1:1, 1461*82 = 119802
+  const headerSize = headerRegion.width * headerRegion.height; // 280*34 = 9520
+  const editorSize = editorRegion.width * editorRegion.height; // native 1:1, 1493*82 = 122426
   const headerGray = opts.headerGray ?? makeGrayBitmap(headerSize, 237, 200, 240, 25);
   const editorGray = opts.editorGray ?? makeGrayBitmap(editorSize, 250, 100, 120, 40);
   const { bg: headerBg, inkPixels: headerInkPixels } = countHeaderInkPixels(headerGray);
@@ -806,7 +806,7 @@ function decodeGrayPng(png: Buffer): { width: number; height: number; gray: Buff
   return { width, height, gray };
 }
 
-const EDITOR_BYTES = 1461 * 82;
+const EDITOR_BYTES = 1493 * 82;
 // Editor bitmap as it looks once the draft has left the input box.
 const emptyEditorGray = () => makeGrayBitmap(EDITOR_BYTES, 250, 0, 0);
 const textBlock = (res: any) => JSON.parse(res.result.content.find((c: any) => c.type === 'text').text);
@@ -814,9 +814,9 @@ const textBlock = (res: any) => JSON.parse(res.result.content.find((c: any) => c
 test('computeHeaderRegion, countHeaderInkPixels, exact 1:1 header match (0px tolerance), and decoupled editor', () => {
   const win = { id: '1', x: 0, y: 0, width: 1836, height: 884, title: '微信' };
   const headerRegion = computeHeaderRegion(win, 1836, 884);
-  assert.deepEqual(headerRegion, { x: 355, y: 12, width: 280, height: 44 });
+  assert.deepEqual(headerRegion, { x: 323, y: 44, width: 280, height: 34 });
   const editorRegion = computeEditorRegion(win, 1836, 884);
-  assert.deepEqual(editorRegion, { x: 355, y: 742, width: 1461, height: 82 });
+  assert.deepEqual(editorRegion, { x: 323, y: 742, width: 1493, height: 82 });
   assert.equal(computeHeaderRegion({ ...win, width: 400, height: 200 }, 1836, 884), null);
   assert.equal(computeEditorRegion({ ...win, width: 400, height: 200 }, 1836, 884), null);
 
@@ -828,7 +828,7 @@ test('computeHeaderRegion, countHeaderInkPixels, exact 1:1 header match (0px tol
   assert.equal(isInSendButtonZone(1750, 850, null), false);
 
   // Blank header ink detection
-  const headerBytes = 280 * 44;
+  const headerBytes = 280 * 34;
   const blankBuf = makeGrayBitmap(headerBytes, 237, 0, 0);
   assert.deepEqual(countHeaderInkPixels(blankBuf), { bg: 237, inkPixels: 0, totalPixels: headerBytes });
   const sparseBuf = makeGrayBitmap(headerBytes, 237, 100, MIN_HEADER_INK_PIXELS - 1, 20);
@@ -872,7 +872,7 @@ test('computeHeaderRegion, countHeaderInkPixels, exact 1:1 header match (0px tol
 
   // 5. Default editor check is pixel-exact on the native 1:1 bitmap (DEFAULT_EDITOR_MAX_DIFF_PIXELS = 0); null opts into diagnostic-only
   assert.equal(DEFAULT_EDITOR_MAX_DIFF_PIXELS, 0);
-  assert.equal(fpA.editorGray.length, 1461 * 82);
+  assert.equal(fpA.editorGray.length, 1493 * 82);
   const fpEditedEditor = makeTestFingerprint({
     headerGray: Buffer.from(fpA.headerGray),
     editorGray: makeGrayBitmap(EDITOR_BYTES, 250, 500, 300, 15),
@@ -1153,8 +1153,8 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
     assert.equal(draftRes.result.content[0].mimeType, 'image/png');
     const draftMeta = JSON.parse(draftRes.result.content[1].text);
     assert.deepEqual(draftMeta.images, ['screenshot', 'header_native', 'editor_native']);
-    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[2].data, 'base64')), { width: 280, height: 44 });
-    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[3].data, 'base64')), { width: 1461, height: 82 });
+    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[2].data, 'base64')), { width: 280, height: 34 });
+    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[3].data, 'base64')), { width: 1493, height: 82 });
     assert.match(draftMeta.fingerprint_summary.header_digest, /^[0-9a-f]{32}$/);
     assert.equal(draftMeta.ok, true);
     assert.equal(draftMeta.text_length, SECRET_MSG.length);
@@ -1181,7 +1181,7 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
     assert.deepEqual(keysSent, ['Return']);
 
     // 6a. Blank header rejected on woc_draft_reply with header_blank (no draft_id issued!)
-    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(280 * 44, 237, 0, 0) });
+    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(280 * 34, 237, 0, 0) });
     const blankDraftRes = await rpc(1301, 'tools/call', {
       name: 'woc_draft_reply',
       arguments: { instance_id: RUNNING_INST.id, text: 'blank-header-test' },
@@ -1586,7 +1586,7 @@ test('multi-sample early-exit EDITOR verification (blink recovery, 1-char edit r
 
 test('session gate: woc_session_header digest pins the chat, a new draft retires older ones, uncertain input never leaves a draft confirmable', async () => {
   const chatA = makeTestFingerprint();
-  const chatBHeader = makeGrayBitmap(280 * 44, 237, 900, 346, 25);
+  const chatBHeader = makeGrayBitmap(280 * 34, 237, 900, 346, 25);
   let live = chatA;
   let switchChatOnPaste = false;
   let captureThrowsAfterPaste = false;
@@ -1645,7 +1645,7 @@ test('session gate: woc_session_header digest pins the chat, a new draft retires
     assert.equal(hdr.header_blank, false);
     assert.equal(hdr.header_ink_pixels, 240);
     const decoded = decodeGrayPng(Buffer.from(hdrRes.result.content[0].data, 'base64'));
-    assert.deepEqual({ width: decoded.width, height: decoded.height }, { width: 280, height: 44 });
+    assert.deepEqual({ width: decoded.width, height: decoded.height }, { width: 280, height: 34 });
     assert.ok(decoded.gray.equals(chatA.headerGray));
     assert.equal(computeHeaderDigest(decoded.gray, decoded.width, decoded.height), hdr.header_digest);
     // Read-only: works without consuming the write rate limit and is refused cleanly on a stopped instance
@@ -1992,7 +1992,7 @@ test('woc_draft_image: validates signature, pins header, pastes under lock, conf
   let returns = 0;
   let editorHasImage = false;
 
-  const baseHeader = Buffer.alloc(280 * 44, 240);
+  const baseHeader = Buffer.alloc(280 * 34, 240);
   for (let y = 10; y < 30; y++) baseHeader.fill(40, y * 280 + 10, y * 280 + 90);
   const emptyEditor = Buffer.alloc(1481 * 82, 240);
   const imageEditor = Buffer.alloc(1481 * 82, 240);
@@ -2008,7 +2008,7 @@ test('woc_draft_image: validates signature, pins header, pastes under lock, conf
       displayWidth: 1836,
       displayHeight: 884,
       wechatWindow: { id: '10485776', x: 0, y: 0, width: 1836, height: 884, title: '微信' },
-      headerRegion: { x: 355, y: 12, width: 280, height: 44 },
+      headerRegion: { x: 323, y: 44, width: 280, height: 34 },
       editorRegion: { x: 355, y: 742, width: 1481, height: 82 },
       headerGray,
       editorGray,
