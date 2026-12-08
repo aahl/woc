@@ -2,6 +2,7 @@
 // 口令永远不从 MCP 工具入参走，只经面板管理路由写进实例卷。
 
 import os from 'node:os';
+import { Transform } from 'node:stream';
 import type { Instance } from './store.js';
 import type { WatchResult } from './events.js';
 import { dockerClient, execCreate } from './docker.js';
@@ -341,6 +342,85 @@ export async function msgdbCaptureCancel(inst: Instance): Promise<CaptureState> 
 }
 
 /** 查询：把 CLI 子命令的结果原样返回（MCP 工具与面板共用）。 */
+// ---------- 媒体（doc §15） ----------
+
+export interface MediaLocate {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  kind?: string;
+  variant?: string;
+  path?: string;
+  size?: number;
+  mime?: string;
+  file_md5?: string;
+  create_time?: number;
+}
+
+/** 媒体定位：实例侧解映射 + （图片）V2 解码落 tmp；返回面板要的元信息与容器内路径。 */
+export async function msgdbMediaLocate(inst: Instance, chat: string, localId: number): Promise<MediaLocate> {
+  const res = await runMsgdb(inst, ['media', 'locate', '--chat', chat, '--local-id', String(localId)], 30000);
+  return res as MediaLocate;
+}
+
+/**
+ * 从实例容器里取单个文件的流。getArchive 返回的是 tar，这里做最小抽取：
+ * 跳过 pax/长名扩展头，遇到第一个常规文件就把正文原样透传，一个连接只取一个文件。
+ */
+export function fileStreamFromContainer(inst: Instance, path: string): Promise<NodeJS.ReadableStream | null> {
+  return (async () => {
+    let tar: NodeJS.ReadableStream;
+    try {
+      tar = (await dockerClient.getContainer(inst.containerName).getArchive({ path })) as NodeJS.ReadableStream;
+    } catch {
+      return null;
+    }
+    let header = Buffer.alloc(0);
+    let bodyLeft = -1; // -1 = 还在读头；>=0 = 正文剩余
+    let done = false;
+    const out = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        if (done) return cb();
+        while (chunk.length > 0) {
+          if (bodyLeft < 0) {
+            const need = 512 - header.length;
+            const take = chunk.subarray(0, need);
+            header = Buffer.concat([header, take]);
+            chunk = chunk.subarray(take.length);
+            if (header.length < 512) return cb();
+            if (header.subarray(0, 512).every((b) => b === 0)) {
+              done = true;
+              return cb();
+            }
+            const typeflag = String.fromCharCode(header[156]);
+            const size = parseInt(header.subarray(124, 136).toString().replace(/\0| /g, ''), 8) || 0;
+            if (typeflag === 'x' || typeflag === 'g' || typeflag === 'L') {
+              bodyLeft = Math.ceil(size / 512) * 512; // pax 头：整段跳过
+              header = Buffer.alloc(0);
+              continue;
+            }
+            bodyLeft = size;
+            header = Buffer.alloc(0);
+          } else {
+            const take = chunk.subarray(0, bodyLeft);
+            bodyLeft -= take.length;
+            chunk = chunk.subarray(take.length);
+            this.push(take);
+            if (bodyLeft === 0) {
+              done = true;
+              return cb();
+            }
+          }
+        }
+        cb();
+      },
+    });
+    tar.on('error', (e) => out.destroy(e as Error));
+    tar.pipe(out);
+    return out as NodeJS.ReadableStream;
+  })();
+}
+
 /** 事件流：取指定会话在游标之后的新消息（内含一次增量 sync）。 */
 export async function msgdbWatch(
   inst: Instance,

@@ -9,7 +9,17 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { signMediaId } from './media-handle.js';
 import type { Instance } from './store.js';
+
+export interface WatchMediaInfo {
+  kind: string;
+  variant?: string;
+  size?: number | null;
+  file_md5: string;
+  create_time: number;
+  exists: boolean;
+}
 
 export interface WatchMessage {
   chat: string;
@@ -21,6 +31,7 @@ export interface WatchMessage {
   type: string;
   preview: string;
   mention_self: boolean;
+  media?: WatchMediaInfo;
 }
 
 export interface WatchResult {
@@ -491,6 +502,21 @@ export class EventHub {
 
     for (const msg of res.messages ?? []) {
       this.seq += 1;
+      // 图片/视频消息带 media 元信息（来自实例侧 peek）；文件在盘上时补签 media_id
+      let mediaField: Record<string, unknown> | undefined;
+      if (msg.media) {
+        mediaField = { ...msg.media };
+        const signed = msg.media.exists
+          ? signMediaId(this.deps.token, {
+              chat: msg.chat,
+              local_id: msg.local_id,
+              file_md5: msg.media.file_md5,
+              kind: msg.media.kind,
+              create_time: msg.media.create_time,
+            })
+          : null;
+        if (signed) mediaField.media_id = signed;
+      }
       const params = {
         instance_id: instanceId,
         chat: msg.chat,
@@ -502,6 +528,7 @@ export class EventHub {
         type: msg.type,
         preview: msg.preview,
         mention_self: msg.mention_self,
+        ...(mediaField ? { media: mediaField } : {}),
       };
       const frame = sseFrame('woc/message', { jsonrpc: '2.0', method: 'woc/message', params }, this.seq);
       const entry: RingEntry = {

@@ -128,7 +128,8 @@ import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdat
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
-import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames } from './msgdb.js';
+import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, fileStreamFromContainer } from './msgdb.js';
+import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
   captureInstanceScreenshot,
   captureSessionFingerprint,
@@ -1574,6 +1575,52 @@ app.get('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   return msgdbCapturePoll(inst);
+});
+
+// 媒体下载（doc §15.3）：带签名 URL 直接可下（浏览器 <img> 用）；裸请求要求 MCP Bearer。
+// 句柄过期/被篡改一律 403，不区分原因（避免探测面）。
+app.get('/api/admin/instances/:id/msgdb/media', async (req, reply) => {
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const mediaId = String((req.query as any).id ?? '');
+  const payload = verifyMediaId(MCP_TOKEN, mediaId);
+  const bearerOk = MCP_TOKEN !== '' && req.headers.authorization === `Bearer ${MCP_TOKEN}`;
+  if (!payload && !bearerOk) return reply.code(401).send({ error: 'unauthorized' });
+
+  let chat: string;
+  let localId: number;
+  if (payload) {
+    chat = payload.chat;
+    localId = payload.local_id;
+  } else {
+    chat = String((req.query as any).chat ?? '');
+    localId = Number((req.query as any).local_id ?? 0);
+    if (!chat || !localId) return reply.code(400).send({ error: 'chat 与 local_id 必填，或提供有效签名 id' });
+  }
+
+  const meta = await msgdbMediaLocate(inst, chat, localId);
+  if (!meta.ok) {
+    return reply.code(meta.error === 'media_not_downloaded' || meta.error === 'media_not_found' ? 404 : 502).send(meta);
+  }
+  if (typeof meta.path !== 'string' || typeof meta.size !== 'number') {
+    return reply.code(502).send({ ok: false, error: 'media_bad_meta' });
+  }
+  const stream = await fileStreamFromContainer(inst, meta.path);
+  if (!stream) return reply.code(404).send({ ok: false, error: 'media_not_downloaded', message: '实例里取不到文件' });
+
+  // 签名句柄里带了原始坐标：转发时按签发时刻的内容重新签，链接继续可用
+  const fresh = payload ?? undefined;
+  reply.header('Content-Type', meta.mime || 'application/octet-stream');
+  reply.header('Content-Length', String(meta.size));
+  reply.header('Cache-Control', 'private, max-age=3600');
+  if (fresh) {
+    const renewed = signMediaId(MCP_TOKEN, {
+      chat: fresh.chat, local_id: fresh.local_id, file_md5: fresh.file_md5,
+      kind: fresh.kind, create_time: fresh.create_time,
+    });
+    if (renewed) reply.header('X-Media-Id', renewed);
+  }
+  return reply.send(stream);
 });
 
 app.delete('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {

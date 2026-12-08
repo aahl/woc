@@ -8,7 +8,8 @@ import { unlink } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
-import { msgdbStatus, msgdbQuery, type MsgdbResult } from './msgdb.js';
+import { msgdbStatus, msgdbQuery, msgdbMediaLocate, type MsgdbResult } from './msgdb.js';
+import { signMediaId } from './media-handle.js';
 import type { ClipboardTextResult, RuntimeState, TransferFile, WechatStatus } from './docker.js';
 import {
   compareSessionFingerprints,
@@ -179,6 +180,8 @@ export interface WriteRateLimitConfig {
 
 export interface McpDeps {
   authToken?: string;
+  /** 签媒体句柄用的密钥（默认取 authToken；面板部署里两者同源）。 */
+  mcpToken?: string;
   allowWrite?: boolean;
   allowDbRead?: boolean;
   allowAutoSend?: boolean;
@@ -602,6 +605,23 @@ export const MCP_DB_TOOLS: Tool[] = [
         account: { type: 'string' },
       },
       required: ['instance_id', 'chat'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_get_media',
+    description:
+      'Locate a media message (image/video) and return metadata plus a signed download handle. Images are returned as thumbnails unless the original was downloaded in the client (variant field says which). Videos are the plaintext mp4. The URL works without auth until it expires (24h); to fetch the bytes, GET that URL. Does not return base64.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: { type: 'string' },
+        chat: { type: 'string', description: 'Chat username where the media message lives.' },
+        local_id: { type: 'number', description: 'Message local_id (from woc_get_messages or an event).' },
+        account: { type: 'string' },
+      },
+      required: ['instance_id', 'chat', 'local_id'],
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -1754,6 +1774,55 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       toolName === 'woc_send_video' ||
       toolName === 'woc_prepare_file';
 
+    if (toolName === 'woc_get_media' && state.allowDbRead) {
+      const id = requireInstanceId(args);
+      logInstanceId = id;
+      if (!dbInstanceAllowed(id)) {
+        log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=instance_forbidden`);
+        return jsonTextResult({ ok: false, error: 'instance_forbidden', instance_id: id }, true);
+      }
+      const inst = deps.findInstance(id);
+      if (!inst) {
+        log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+        return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+      }
+      const chat = typeof args.chat === 'string' && args.chat.trim() ? args.chat.trim() : '';
+      const localId = typeof args.local_id === 'number' ? Math.floor(args.local_id) : 0;
+      if (!chat || !localId) {
+        return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'chat and local_id are required' }, true);
+      }
+      if (!dbRate(id, chat)) {
+        log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=rate_limited`);
+        return jsonTextResult({ ok: false, error: 'rate_limited', instance_id: id }, true);
+      }
+      const meta = await msgdbMediaLocate(inst, chat, localId);
+      if (!meta.ok) {
+        log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=${meta.error}`);
+        return jsonTextResult({ ok: false, error: meta.error || 'media_failed', message: meta.message }, true);
+      }
+      const mediaId = signMediaId(deps.mcpToken ?? '', {
+        chat,
+        local_id: localId,
+        file_md5: String(meta.file_md5 ?? ''),
+        kind: String(meta.kind ?? ''),
+        create_time: Number(meta.create_time ?? 0),
+      });
+      const result = {
+        ok: true,
+        chat,
+        local_id: localId,
+        kind: meta.kind,
+        variant: meta.variant,
+        size: meta.size,
+        mime: meta.mime,
+        create_time: meta.create_time,
+        media_id: mediaId,
+        url: mediaId ? `/api/admin/instances/${id}/msgdb/media?id=${mediaId}` : undefined,
+      };
+      log(`[mcp] tool=${toolName} instanceId=${id} chat_hash=${createHash('sha256').update(chat).digest('hex').slice(0, 12)} durationMs=${state.now() - t0} ok=true`);
+      return jsonTextResult(result, false);
+    }
+
     // Strict feature gate: when MCP_ALLOW_WRITE !== '1', write tools (and their read-only companion) behave as unknown tools.
     if ((isWriteTool || toolName === 'woc_session_header') && !state.allowWrite) {
       log(`[mcp] tool=${toolName} instanceId=- durationMs=${state.now() - t0} ok=false reason=unknown_tool`);
@@ -2069,6 +2138,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         case 'woc_get_messages':
         case 'woc_search_messages':
         case 'woc_list_contacts':
+        case 'woc_get_media':
         case 'woc_get_chat_members': {
           const id = requireInstanceId(args);
           logInstanceId = id;

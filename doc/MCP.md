@@ -57,10 +57,11 @@
 |------|------|
 | `woc_db_status` | 账号、各库是否已缓存 / 解密页数 / WAL 段、缓存大小、口令是否已配置 |
 | `woc_list_chats` | 会话列表（含未读数快照），`before_sort_ts` 翻页 |
-| `woc_get_messages` | 单会话消息分页；`local_id` 在会话内单调递增，用 `next_after_local_id` 做增量游标 |
+| `woc_get_messages` | 单会话消息分页；`local_id` 在会话内单调递增，用 `next_after_local_id` 做增量游标；图片/视频消息带 `media` 元信息 |
 | `woc_search_messages` | 关键词搜索（整表 LIKE）；给 `chat` 或 `since` 限定范围，否则可能 `scan_truncated` |
 | `woc_list_contacts` | 联系人 / 群搜索（≥2 字符），不返回手机号 |
 | `woc_get_chat_members` | 群成员，从群 protobuf 解析（`source=room_data`，全量含潜水的，名字是群昵称）；解析失败回落消息反推（`degraded=true`，只有发过言的） |
+| `woc_get_media` | 图片/视频元信息 + 签名下载 URL（24 小时有效）；图片优先原图、没下载过回落缩略图（看 `variant`）；不返回 base64，要字节自己 GET 那个 URL |
 
 - 未读数来自 PC 客户端快照，人一点开会话就清零，只用于展示；读工具不会把消息标记为已读。
 - 限速按实例 120 次/分、单会话 30 次/分；单次响应超过 512 KB 会按整条回退并置 `truncated=true`。
@@ -178,7 +179,8 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 - 实例里要有 `xdotool`、`xclip`、`ffmpeg`、`timeout`（目前的实例镜像都自带）。缺了会提示「请先升级实例」。
 - 读侧工具要求面板先完成一次同步（`/api/admin/instances/:id/msgdb/sync`）。缓存没跟上时，读到的消息可能比界面少——看 `woc_db_status` 里的 `decrypted_at` 和各库的 `wal_size`。
 - 微信会把库文件预分配得比实际大，只解头部声明的页数；WAL 只回放当前世代，更早的段是 checkpoint 残留、不回放。
-- 49 类消息只尽力抽 `title` / `des` / `url`；系统消息给 `sub_type` + 可读摘要，原文保留；其它类型只返回类型标签；媒体原文件不在读侧范围内。
+- 49 类消息只尽力抽 `title` / `des` / `url`；系统消息给 `sub_type` + 可读摘要，原文保留；其它类型只返回类型标签。
+- 媒体：图片是 V2 容器，实例侧解码后经签名 URL 下载；**旧视频/图片正文会被微信客户端自动清理**，映射还在但文件不在，返回 `media_not_downloaded`（在客户端里点开那条消息就会重新下载）。
 - 群成员解析自群 protobuf，全量含潜水成员，名字是群昵称（和界面一致）；解析失败才回落消息反推。
 - 协议上只实现了无状态的 JSON 响应：`initialize`、`ping`、`tools/list`、`tools/call`。没有 SSE 流（`GET /mcp` 返回 405）、不支持批量请求。
 
