@@ -46,6 +46,12 @@ else
   bad "④ WAL 回放夹具失败"
 fi
 
+if docker run --rm -v "$REPO/docker/tests:/tests:ro" -e PYTHONPATH=/woc --entrypoint python3 "$IMG" /tests/test_watch.py >/dev/null 2>&1; then
+  note "④b 增量监听夹具通过"
+else
+  bad "④b 增量监听夹具失败"
+fi
+
 # ⑤ CLI 能起来（probe 不写盘）
 if docker run --rm --entrypoint python3 -e PYTHONPATH=/woc "$IMG" -m msgdb --root /tmp/x --files /tmp/none probe >/dev/null 2>&1; then
   note "⑤ CLI probe 可用"

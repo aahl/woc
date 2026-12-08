@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from msgdb import crypto, query, sites, store, sync as sync_mod
+from msgdb import crypto, query, sites, store, sync as sync_mod, watch
 
 
 def _emit(payload: dict, code: int = 0) -> int:
@@ -47,6 +47,12 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--force", action="store_true", help="忽略变更判定，全部重解")
     sp.add_argument("--cache-mb", type=int, default=512)
     sp.add_argument("--max-db-mb", type=int, default=1024)
+
+    wp = sub.add_parser("watch", help="增量监听新消息（事件流用）")
+    wp.add_argument("--chat", action="append", required=True,
+                    help="<username>[:<since>]；since=-1 只对齐游标")
+    wp.add_argument("--account")
+    wp.add_argument("--no-sync", action="store_true")
 
     kp = sub.add_parser("key", help="口令管理")
     kp.add_argument("action", choices=["verify"])
@@ -107,6 +113,16 @@ def main(argv: list[str] | None = None) -> int:
                     max_db_mb=args.max_db_mb,
                 )
             return _emit(result)
+
+        if args.cmd == "watch":
+            chats: list[tuple[str, int]] = []
+            for spec in args.chat:
+                name, sep, since = spec.rpartition(":")
+                if not sep:
+                    name, since = spec, "-1"
+                chats.append((name, int(since)))
+            payload = watch.collect(root, files, chats, args.account, do_sync=not args.no_sync)
+            return _emit(payload)
 
         if args.cmd == "sites":
             site = sites.lookup(args.version, args.arch)

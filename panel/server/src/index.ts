@@ -127,7 +127,8 @@ import {
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
-import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel } from './msgdb.js';
+import { registerEventStream } from './events.js';
+import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames } from './msgdb.js';
 import {
   captureInstanceScreenshot,
   captureSessionFingerprint,
@@ -2079,6 +2080,24 @@ const desktopHandler = (req: FastifyRequest, reply: FastifyReply) => {
 
 app.all('/desktop/:id', desktopHandler);
 app.all('/desktop/:id/*', desktopHandler);
+
+// ---------- 事件流（GET /api/events）：共用 MCP token，跟随读侧开关 MCP_ALLOW_DB_READ；关着返回 404 ----------
+const MCP_TOKEN = (process.env.MCP_AUTH_TOKEN ?? '').trim();
+registerEventStream(app, {
+  enabled: process.env.MCP_ALLOW_DB_READ === '1' && MCP_TOKEN !== '',
+  token: MCP_TOKEN,
+  allowedHosts: ALLOWED_HOSTS,
+  findInstance,
+  fetchMessages: msgdbWatch,
+  listChats: msgdbChatNames,
+  // 空 = 不限制实例；非空时越权返回 instance_forbidden
+  allowedInstances: (process.env.MCP_DB_INSTANCES ?? '').split(',').map((v) => v.trim()).filter(Boolean),
+  // 空 = 不限制会话；非空时只允许列出的会话，且禁用 chat=*
+  allowedChats: (process.env.WOC_EVENTS_CHATS ?? '').split(',').map((v) => v.trim()).filter(Boolean),
+  panelVersion: CURRENT_VERSION,
+  // 轮询间隔可调：默认 5 s；调大省 CPU，调小只影响「库变了之后多久推送」
+  pollIntervalMs: Number(process.env.WOC_EVENTS_POLL_MS || 5000),
+});
 
 // ---------- MCP 端点（POST /mcp）：没设 MCP_AUTH_TOKEN 时不注册；写工具另需 MCP_ALLOW_WRITE=1（见 mcp.ts） ----------
 registerMcp(app, {

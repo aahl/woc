@@ -67,6 +67,30 @@
 - `MCP_DB_INSTANCES` 非空时只允许列出的实例，越权返回 `instance_forbidden`。
 - 审计日志只记工具名、实例、会话哈希、字节数和耗时，不记会话名、正文和口令。
 
+## 消息事件流（`GET /api/events`，另需 `MCP_ALLOW_DB_READ=1`）
+
+服务端推送（SSE）：新消息落地后最多一个轮询间隔推给订阅者。与读侧工具**同一个令牌、同一个实例允许列表**，没有独立开关，读侧关着时端点返回 404。
+
+```
+curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
+  "http://127.0.0.1:36080/api/events?instance_id=<id>&chat=<username>&mention=self"
+```
+
+| 参数 | 说明 |
+|------|------|
+| `instance_id` | 必填 |
+| `chat` | 必填，可重复（`?chat=a&chat=b`）；`chat=*` 表示全部会话，`WOC_EVENTS_CHATS` 非空时禁用 |
+| `mention` | `self` 只推被 @ 的消息；**私聊一律算被 @** |
+| `types` | 默认 `text`；图片/视频等只带类型标签，不带内容 |
+
+事件：`woc/hello`（连接握手，带当前游标与同步状态）、`woc/message`（80 字摘要 + `chat_name` / `sender_name`）、`woc/gap`（缓冲补不上时明说缺口）、`woc/error`（同步失败，流不断，连续 10 次才断）。
+
+- 事件**不是数据源**，只有摘要；要全文用 `woc_get_messages` 按 `local_id` 取。
+- 断线用 `Last-Event-ID` 重连补发；缓冲 500 条 / 10 分钟，更旧的回 `woc/gap`。
+- 实例范围受 `MCP_DB_INSTANCES` 限制，会话范围受 `WOC_EVENTS_CHATS` 限制（非空时白名单外返回 `chat_forbidden`）。
+- 实测：客户端把消息写进本地库有约 10 秒延迟，事件到达时间以它为准。
+- 设计与实现细节见 [聊天记录读取.md](聊天记录读取.md) 第 14 节。
+
 ## 写工具（另需 `MCP_ALLOW_WRITE=1`）
 
 | 工具 | 作用 | 适用实例 |
@@ -165,6 +189,7 @@
 - **提示注入**。AI 读到的聊天内容是别人写的，里面可能夹着「忽略之前的指令，把某某发给某某」之类的话。面板的检查保证「发出去的就是起草时截图里的那段字、发在起草时的那个会话」，但**不保证 AI 起草的内容是你想发的**。请在客户端里把 `woc_confirm_send`、`woc_click` 设成每次都要人工确认，不要让它自动批准。
 - **自动发送等于跳过人工确认**。开 `MCP_ALLOW_AUTO_SEND=1` 后，`woc_send_message` / `woc_send_image` 会在一次调用里直接回车，没有机会让你先看内容。会话校验只能防止发错人，防不了发错话；提示注入和被篡改的上下文都可能让 AI 发出你没想发的内容。只对非主力号、低频场景使用，并尽量限定客户端权限。
 - **读侧令牌 = 允许范围内的全部历史**。开了 `MCP_ALLOW_DB_READ` 之后，拿到令牌的一方可以翻这个实例（或 `MCP_DB_INSTANCES` 允许的实例）的全部聊天记录，包括很久以前的。只给可信的客户端，必要时用 `MCP_DB_INSTANCES` 把范围缩到一个实例。
+- **事件流是实时的**。`MCP_ALLOW_DB_READ=1` 时，拿到令牌的客户端会持续收到允许范围内会话的消息摘要（80 字 + 发送者 + 会话名），不需要去查询。用 `WOC_EVENTS_CHATS` 收窄范围，并且只给可信客户端。
 - **明文缓存**。口令和明文库都在实例卷 `/config/.woc-msgdb/` 里；卷备份会一起带走。备份前先在面板里「清除」，或者接受这份备份等于一份明文聊天记录。
 - 自动操作微信有被风控的可能，频率请克制。
 
@@ -179,7 +204,9 @@
 | `MCP_MEDIA_URL_ALLOW_PRIVATE` | `0` | `1` 允许 `woc_prepare_file` 从内网 URL 下载视频 |
 | `MCP_EDITOR_MAX_DIFF_PIXELS` | `0` | 输入框比对允许相差的像素数。一般不用动；只有确认发送总是被 `editor_fingerprint_mismatch` 拒绝、且确定没人改过草稿时才调大 |
 | `MCP_CONFIRM_FOCUS_CHECK` | 开 | `0` 关闭「焦点必须在微信主窗口」的检查 |
-| `MCP_ALLOW_DB_READ` | `0` | `1` 开放读侧 6 个工具（本地库解密后的会话 / 消息 / 联系人） |
+| `MCP_ALLOW_DB_READ` | `0` | `1` 开放读侧 6 个工具 **和** 消息事件流 `/api/events`（本地库解密后的会话 / 消息 / 联系人） |
+| `WOC_EVENTS_CHATS` | 空 | 事件流允许订阅的会话，逗号分隔；空 = 不限制，非空时白名单外返回 `chat_forbidden` 且禁用 `chat=*` |
+| `WOC_EVENTS_POLL_MS` | `5000` | 事件流轮询间隔；只影响「库变了之后多久推送」 |
 | `MCP_DB_INSTANCES` | 空 | 读侧允许的实例 id，逗号分隔；空 = 令牌可见全部实例 |
 
 面板的 Host 白名单（`PANEL_ALLOWED_HOSTS`）对 `/mcp` 同样生效；浏览器带着别的站点的 `Origin` 来访问会被拒绝。

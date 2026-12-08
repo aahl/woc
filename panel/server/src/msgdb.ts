@@ -3,6 +3,7 @@
 
 import os from 'node:os';
 import type { Instance } from './store.js';
+import type { WatchResult } from './events.js';
 import { dockerClient, execCreate } from './docker.js';
 
 const DEFAULT_TIMEOUT_MS = 20000;
@@ -340,6 +341,23 @@ export async function msgdbCaptureCancel(inst: Instance): Promise<CaptureState> 
 }
 
 /** 查询：把 CLI 子命令的结果原样返回（MCP 工具与面板共用）。 */
+/** 事件流：取指定会话在游标之后的新消息（内含一次增量 sync）。 */
+export async function msgdbWatch(
+  inst: Instance,
+  chats: { chat: string; since: number }[],
+): Promise<WatchResult> {
+  const args = ['watch', ...chats.flatMap((c) => ['--chat', `${c.chat}:${c.since}`])];
+  return normalize(await runMsgdb(inst, args, 15000)) as WatchResult;
+}
+
+/** 事件流 chat=* 用：列出缓存里的会话 username。 */
+export async function msgdbChatNames(inst: Instance): Promise<string[]> {
+  const res = await runMsgdb(inst, ['chats', '--limit', '200']);
+  if (!res.ok) throw new Error(String(res.message || res.error));
+  const chats = (res as { chats?: Array<{ chat: string }> }).chats ?? [];
+  return chats.map((c) => c.chat);
+}
+
 export async function msgdbQuery(
   inst: Instance,
   command: 'chats' | 'messages' | 'search' | 'contacts' | 'members',

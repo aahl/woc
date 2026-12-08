@@ -1,0 +1,202 @@
+"""增量监听：列出指定会话在游标之后的新消息（只读）。
+
+给事件流用：面板每 2 秒调一次，传 `--chat <username>:<since>`，拿回新消息与下一游标。
+`since` 为 -1 表示「只告诉我现在的最新位置」，不返回历史消息——订阅时用它对齐游标，
+避免把订阅前的旧消息当成新事件。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+from msgdb import query, store, sync as sync_mod
+
+PREVIEW_LIMIT = 80
+ATUSER_RE = re.compile(r"<atuserlist>(.*?)</atuserlist>", re.S)
+PER_CHAT_LIMIT = 200
+
+
+def _at_users(source) -> list[str]:
+    """从消息 source 的 msgsource XML 里取被 @ 的对象（wxid / 微信号 / 昵称）。"""
+    if not source:
+        return []
+    if isinstance(source, str):
+        text = source
+    else:
+        raw = query.zstd_decompress(source) if source[:4] == b"\x28\xb5\x2f\xfd" else source
+        if not raw:
+            return []
+        text = raw.decode("utf-8", "replace")
+    m = ATUSER_RE.search(text)
+    if not m:
+        return []
+    return [
+        re.sub(r"^<!\[CDATA\[|\]\]>$", "", u.strip()).strip()
+        for u in m.group(1).split(",")
+        if u.strip()
+    ]
+
+
+def _name(contact_con: sqlite3.Connection | None, username: str | None) -> str:
+    if not contact_con or not username:
+        return username or ""
+    row = contact_con.execute(
+        "SELECT remark, nick_name FROM contact WHERE username=?", (username,)
+    ).fetchone()
+    if not row:
+        return username
+    return row[0] or row[1] or username
+
+
+def _msg_con(reader: query.Reader, table: str) -> sqlite3.Connection | None:
+    for path in sorted((reader.base / "message").glob("message_*.db")):
+        con = reader._conn(path)
+        if con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            return con
+    return None
+
+
+def collect(
+    root: Path,
+    files: Path,
+    chats: list[tuple[str, int]],
+    account: str | None = None,
+    *,
+    do_sync: bool = True,
+) -> dict:
+    if do_sync:
+        passphrase = store.read_passphrase(root)
+        with store.SyncLock(root):
+            sync_mod.sync(root, files, passphrase)
+
+    reader = query.Reader(root, account)
+    try:
+        contact_path = reader.base / "contact" / "contact.db"
+        contact_con = (
+            sqlite3.connect(f"file:{contact_path}?mode=ro", uri=True)
+            if contact_path.exists()
+            else None
+        )
+        first = _msg_con(reader, "Msg_" + hashlib.md5(chats[0][0].encode()).hexdigest()) if chats else None
+        self_row = first.execute("SELECT user_name FROM Name2Id WHERE rowid=2").fetchone() if first else None
+        self_wxid = self_row[0] if self_row else None
+        self_name = _name(contact_con, self_wxid) or None
+        self_alias = None
+        if contact_con and self_wxid:
+            row = contact_con.execute(
+                "SELECT alias FROM contact WHERE username=?", (self_wxid,)
+            ).fetchone()
+            self_alias = row[0] if row and row[0] else None
+        mine = {v for v in (self_wxid, self_name, self_alias) if v}
+
+        out: list[dict] = []
+        meta: dict[str, dict] = {}
+        for chat, since in chats:
+            table = "Msg_" + hashlib.md5(chat.encode()).hexdigest()
+            con = _msg_con(reader, table)
+            if con is None:
+                meta[chat] = {"name": _name(contact_con, chat), "next_cursor": max(since, 0),
+                              "latest": 0, "error": "chat_not_found"}
+                continue
+
+            latest_row = con.execute(f"SELECT MAX(local_id) FROM {table}").fetchone()
+            latest = latest_row[0] if latest_row and latest_row[0] else 0
+            if since < 0:
+                meta[chat] = {"name": _name(contact_con, chat), "next_cursor": latest, "latest": latest}
+                continue
+
+            rows = con.execute(
+                f"""SELECT local_id, create_time, real_sender_id, local_type, message_content, source
+                    FROM {table} WHERE local_id > ? ORDER BY local_id LIMIT ?""",
+                (since, PER_CHAT_LIMIT),
+            ).fetchall()
+
+            cursor = since
+            for local_id, ts, sender_id, local_type, content, source in rows:
+                cursor = max(cursor, local_id)
+                base_type = int(local_type) & 0xFFFFFFFF
+                text = content if isinstance(content, str) else (content or b"").decode("utf-8", "replace")
+                sender_row = con.execute(
+                    "SELECT user_name FROM Name2Id WHERE rowid=?", (sender_id,)
+                ).fetchone()
+                sender = sender_row[0] if sender_row else str(sender_id)
+                is_group = "@chatroom" in chat
+                _, body = query._strip_group_prefix(text, is_group)
+                ated = _at_users(source)
+                if is_group:
+                    mention = bool(ated) and any(u in mine for u in ated)
+                    if not mention and not ated and self_name:
+                        mention = f"@{self_name}" in text
+                else:
+                    # 私聊没有 atuserlist，但消息本来就是对你说的
+                    mention = True
+                out.append(
+                    {
+                        "chat": chat,
+                        "chat_name": _name(contact_con, chat),
+                        "local_id": local_id,
+                        "ts": ts,
+                        "sender": sender,
+                        "sender_name": _name(contact_con, sender),
+                        "type": query.TYPE_LABELS.get(base_type, f"type_{base_type}"),
+                        "preview": " ".join(body.split())[:PREVIEW_LIMIT] if base_type == 1 else "",
+                        "mention_self": mention,
+                    }
+                )
+            if len(rows) < PER_CHAT_LIMIT:
+                cursor = max(cursor, latest)
+            meta[chat] = {"name": _name(contact_con, chat), "next_cursor": cursor, "latest": latest}
+
+        return {
+            "ok": True,
+            "self": {"wxid": self_wxid, "name": self_name},
+            "passphrase": store.passphrase_path(root).exists(),
+            "chats": meta,
+            "messages": out,
+        }
+    finally:
+        reader.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="msgdb watch", description="增量监听新消息（只读）")
+    ap.add_argument("--chat", action="append", required=True,
+                    help="<username>[:<since>]，since=-1 表示只对齐游标")
+    ap.add_argument("--account")
+    ap.add_argument("--root")
+    ap.add_argument("--files")
+    ap.add_argument("--no-sync", action="store_true")
+    args = ap.parse_args(argv)
+
+    chats: list[tuple[str, int]] = []
+    for spec in args.chat:
+        name, sep, since = spec.rpartition(":")
+        if not sep:
+            name, since = spec, "-1"
+        chats.append((name, int(since)))
+
+    root = Path(args.root) if args.root else store.root_dir()
+    files = Path(args.files) if args.files else store.files_root()
+    try:
+        payload = collect(root, files, chats, args.account, do_sync=not args.no_sync)
+    except store.StoreError as exc:
+        print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, ensure_ascii=False))
+        return 1
+    except query.QueryError as exc:
+        print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, ensure_ascii=False))
+        return 1
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

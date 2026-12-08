@@ -189,6 +189,7 @@ docker compose up -d            # compose 默认优先用本地镜像，不会�
 - **绝不要把面板裸暴露公网**：只在内网访问，或经飞牛远程访问 / VPN / 内网穿透；
 - 务必改掉默认密码（默认 admin / wechat）：`cp .env.example .env` 后改 `WOC_PASSWORD`，或登录后在「修改密码」里改；
 - 实例的增删、微信安装/更新等触碰 docker 引擎的操作**仅限管理员**；docker API 绝不暴露给前端；
+- 开了 `MCP_ALLOW_DB_READ` 后，拿到 MCP 令牌的客户端可以读全部历史消息，并**实时收到消息摘要流**（事件流）；范围可用 `MCP_DB_INSTANCES` / `WOC_EVENTS_CHATS` 收窄，详见 [doc/MCP.md](doc/MCP.md)；
 - KasmVNC 凭据由面板服务端注入，**浏览器永远拿不到**；实例容器名由内部随机 ID 派生，避免注入；
 - 面板与外网之间再套一层 HTTPS 反代（飞牛自带反代 / Caddy / Nginx）获得正经 TLS；
 - 进一步加固（陌生设备验证码、审计日志、并发控制）见 [技术方案.md](doc/技术方案.md) 第 5 节。
