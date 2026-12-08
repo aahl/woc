@@ -36,6 +36,7 @@ import {
   VideoSendError,
 } from '../src/mcp-desktop.js';
 import type { RuntimeState } from '../src/docker.js';
+import { isBlockedAddress } from '../src/media-import.js';
 import {
   isOriginAllowed,
   MCP_TOOLS,
@@ -1018,7 +1019,7 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
   try {
     // 1. tools/list returns exact 18 tools (11 read-only + woc_session_header + 6 write) with expected annotations
     const list = await rpc(1, 'tools/list');
-    assert.equal(list.result.tools.length, 18);
+    assert.equal(list.result.tools.length, 19);
     const byName = new Map<string, any>(list.result.tools.map((t: any) => [t.name, t]));
     assert.equal(byName.get('woc_session_header').annotations.readOnlyHint, true);
     assert.equal(byName.get('woc_session_header').annotations.destructiveHint, false);
@@ -1856,7 +1857,7 @@ test('MCP_EDITOR_MAX_DIFF_PIXELS parsing accepts only a bounded non-negative int
   for (const bad of ['-1', '4.5', 'abc', '1e3', '100001', '9999999']) assert.equal(parseEditorMaxDiffEnv(bad), 'invalid');
 });
 
-test('real panel boot: MCP_ALLOW_WRITE=1 exposes 14 tools including woc_session_header, woc_draft_image, woc_confirm_send and woc_discard_draft', { timeout: 20000 }, async () => {
+test('real panel boot: MCP_ALLOW_WRITE=1 exposes 15 tools including woc_session_header, woc_draft_image, woc_confirm_send and woc_discard_draft', { timeout: 20000 }, async () => {
   await withBootedPanel({ MCP_AUTH_TOKEN: TEST_TOKEN, MCP_ALLOW_WRITE: '1' }, async (url) => {
     const listRes = await rawHttp(`${url}/mcp`, {
       method: 'POST',
@@ -1866,7 +1867,7 @@ test('real panel boot: MCP_ALLOW_WRITE=1 exposes 14 tools including woc_session_
     assert.equal(listRes.status, 200);
     assert.equal(listRes.headers['cache-control'], 'no-store, max-age=0');
     const tools = JSON.parse(listRes.body).result.tools;
-    assert.equal(tools.length, 18);
+    assert.equal(tools.length, 19);
     const confirmTool = tools.find((t: any) => t.name === 'woc_confirm_send');
     const discardTool = tools.find((t: any) => t.name === 'woc_discard_draft');
     const draftImageTool = tools.find((t: any) => t.name === 'woc_draft_image');
@@ -2342,7 +2343,7 @@ test('woc_send_message is hidden unless BOTH MCP_ALLOW_WRITE=1 and MCP_ALLOW_AUT
         const videoTool = list.result.tools.find((t: any) => t.name === 'woc_send_video');
         assert.equal(videoTool.annotations.readOnlyHint, false);
         assert.equal(videoTool.annotations.destructiveHint, true);
-        assert.deepEqual(videoTool.inputSchema.required, ['instance_id', 'path', 'expected_header_digest']);
+        assert.deepEqual(videoTool.inputSchema.required, ['instance_id', 'expected_header_digest']);
         assert.deepEqual(videoTool.inputSchema.properties.mechanism.enum, ['drag', 'dialog', 'clipboard']);
       } else {
         const unknownText = await rpc(2, 'tools/call', {
@@ -2639,6 +2640,110 @@ test('woc_send_video: mechanism switch, header pin, human guard, dispatch-only s
     const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]') && l.includes('woc_send_video'));
     assert.ok(auditLines.some((l) => l.includes('"result":"ok"')));
     assert.ok(auditLines.every((l) => !l.includes('/config/Desktop/')));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('media URL guard rejects private/link-local targets', () => {
+  assert.equal(isBlockedAddress('127.0.0.1', false), true);
+  assert.equal(isBlockedAddress('10.1.2.3', false), true);
+  assert.equal(isBlockedAddress('10.1.2.3', true), false);
+  assert.equal(isBlockedAddress('192.168.1.5', false), true);
+  assert.equal(isBlockedAddress('169.254.169.254', false), true);
+  assert.equal(isBlockedAddress('169.254.169.254', true), true); // metadata 永远拒绝
+  assert.equal(isBlockedAddress('8.8.8.8', false), false);
+  assert.equal(isBlockedAddress('::1', false), true);
+  assert.equal(isBlockedAddress('fd00::1', false), true);
+});
+
+test('woc_prepare_file + file_token: path source, single-use token, URL guard', async () => {
+  const dispatched: VideoSendOptions[] = [];
+  const srv = await buildMockMcpServer({
+    allowWrite: true,
+    allowAutoSend: true,
+    rateLimits: { sendMaxPerWindow: 10, sendMinIntervalMs: 0 },
+    activeVncViewerCount: () => 0,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    captureSessionFingerprint: async () => makeTestFingerprint(),
+    probeFileInInstance: async (_inst, opts) => ({
+      resolvedPath: opts.path,
+      name: 'clip.mp4',
+      sizeBytes: 4321,
+      sha256: 'b'.repeat(64),
+      codec: 'h264',
+      format: 'mov,mp4,m4a,3gp,3g2,mj2',
+      durationSec: 3,
+    }),
+    sendVideoInInstance: async (_inst, opts) => {
+      dispatched.push(opts);
+      return { mechanism: opts.mechanism, stage: 'drag_dispatched', sizeBytes: 4321, resolvedPath: opts.path };
+    },
+  });
+
+  const call = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    const digest = makeTestFingerprint().headerDigest;
+
+    // 1. Prepare a path source.
+    const prep = await call(1, 'woc_prepare_file', { instance_id: RUNNING_INST.id, path: '/config/Desktop/clip.mp4' });
+    const prepPayload = JSON.parse(prep.result.content.find((c: any) => c.type === 'text').text);
+    assert.equal(prepPayload.ok, true);
+    assert.match(prepPayload.file_token, /^[a-f0-9]{32}$/);
+    assert.equal(prepPayload.name, 'clip.mp4');
+    assert.equal(prepPayload.size_bytes, 4321);
+
+    // 2. Send with the token; the token is consumed exactly once.
+    const send1 = await call(2, 'woc_send_video', {
+      instance_id: RUNNING_INST.id,
+      file_token: prepPayload.file_token,
+      expected_header_digest: digest,
+      mechanism: 'drag',
+    });
+    assert.equal(JSON.parse(send1.result.content.find((c: any) => c.type === 'text').text).dispatched, true);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].path, '/config/Desktop/clip.mp4');
+
+    const send2 = await call(3, 'woc_send_video', {
+      instance_id: RUNNING_INST.id,
+      file_token: prepPayload.file_token,
+      expected_header_digest: digest,
+    });
+    assert.equal(JSON.parse(send2.result.content[0].text).error, 'file_token_not_found');
+    assert.equal(dispatched.length, 1);
+
+    // 3. url + path together is rejected before any download.
+    const both = await call(4, 'woc_prepare_file', {
+      instance_id: RUNNING_INST.id,
+      url: 'https://example.com/a.mp4',
+      path: '/config/Desktop/clip.mp4',
+    });
+    assert.equal(both.result.isError, true);
+    assert.match(JSON.parse(both.result.content[0].text).error, /invalid_argument/);
+
+    // 4. Private URL is rejected by the real importer before connecting.
+    const blocked = await call(5, 'woc_prepare_file', { instance_id: RUNNING_INST.id, url: 'http://127.0.0.1:9/v.mp4' });
+    assert.equal(JSON.parse(blocked.result.content[0].text).error, 'url_blocked_address');
+
+    // 5. A generic file token is rejected by woc_send_video (reserved for a future file sender).
+    const prepTxt = await call(6, 'woc_prepare_file', { instance_id: RUNNING_INST.id, path: '/config/Desktop/notes.txt' });
+    const txtPayload = JSON.parse(prepTxt.result.content.find((c: any) => c.type === 'text').text);
+    assert.equal(txtPayload.kind, 'file');
+    const sendTxt = await call(7, 'woc_send_video', {
+      instance_id: RUNNING_INST.id,
+      file_token: txtPayload.file_token,
+      expected_header_digest: digest,
+    });
+    assert.equal(JSON.parse(sendTxt.result.content[0].text).error, 'unsupported_video_content');
   } finally {
     await srv.close();
   }

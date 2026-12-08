@@ -3,6 +3,8 @@
 // 没设 MCP_AUTH_TOKEN 时整个端点不注册。协议只用到 initialize / ping / tools/list / tools/call 四个请求，
 // 直接按 JSON-RPC 处理，不引入 SDK 依赖（R7）。实例里的操作见 mcp-desktop.ts。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
@@ -41,10 +43,15 @@ import {
   type VideoSendMechanism,
   type VideoSendOptions,
   type VideoSendResult,
+  type FileKind,
+  type FileProbeOptions,
+  type FileProbeResult,
   VideoSendError,
+  probeFileInInstance,
   sendVideoInInstance,
 } from './mcp-desktop.js';
 import { DIAG_RANGES, filterSince, rangeToMs } from './logs.js';
+import { importVideoFromUrl, MediaImportError, videoNameFromUrl } from './media-import.js';
 
 const MCP_BODY_LIMIT_BYTES = 256 * 1024; // 256 KiB JSON-RPC payload cap
 // Protocol revisions this endpoint answers to; an unknown requested revision is answered with the newest one.
@@ -83,6 +90,25 @@ function hasValidImageSignature(mime: string, b: Buffer): boolean {
   if (mime === 'image/webp') return b.length >= 16 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP';
   if (mime === 'image/bmp') return b.length >= 26 && b.toString('ascii', 0, 2) === 'BM';
   return false;
+}
+
+// 只保留文件名：去路径、控制字符；保留原扩展名（没有就用 fallback 的）。
+function sanitizeFileName(raw: string, fallback: string): string {
+  const base = raw.split(/[\\/]/).pop() || fallback;
+  const extMatch = /\.[A-Za-z0-9]{1,12}$/.exec(base);
+  const ext = extMatch ? extMatch[0] : (fallback.match(/\.[A-Za-z0-9]{1,12}$/)?.[0] || '');
+  const stem = base
+    .replace(/\.[^.]*$/, '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/^[.\s]+/, '')
+    .slice(0, 100)
+    .trim();
+  return `${stem || 'file'}${ext}`;
+}
+
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v)$/i;
+function kindForName(name: string): FileKind {
+  return VIDEO_EXT_RE.test(name) ? 'video' : 'file';
 }
 
 // Validate base64 image arguments shared by woc_draft_image and woc_send_image.
@@ -132,7 +158,9 @@ const DEFAULT_WRITE_MAX_PER_WINDOW = 20;
 const DEFAULT_SEND_WINDOW_MS = 60_000;
 const DEFAULT_SEND_MAX_PER_WINDOW = 3;
 const DEFAULT_SEND_MIN_INTERVAL_MS = 3_000;
-const MAX_VIDEO_SEND_BYTES = 100 * 1024 * 1024; // 100 MiB cap on a video file dispatched from the instance
+const MAX_VIDEO_SEND_BYTES = 100 * 1024 * 1024;
+const VIDEO_TOKEN_TTL_MS = 10 * 60_000;
+const MAX_VIDEO_TOKENS = 32; // 100 MiB cap on a video file dispatched from the instance
 
 export interface ControlLockInfo {
   active: boolean;
@@ -181,6 +209,10 @@ export interface McpDeps {
   // Presses Return once after checking the WeChat main window is still active. Must NOT take the input lock itself.
   sendReturnInInstance?: (inst: Instance, expectedWindowId: string, opts?: { focusCheck?: boolean }) => Promise<void>;
   sendVideoInInstance?: (inst: Instance, opts: VideoSendOptions) => Promise<VideoSendResult>;
+  videoTokenTtlMs?: number;
+  probeFileInInstance?: (inst: Instance, opts: FileProbeOptions) => Promise<FileProbeResult>;
+  uploadVideoToInstance?: (inst: Instance, subdir: string, name: string, size: number, body: AsyncIterable<Buffer>) => Promise<void>;
+  importVideoFromUrl?: typeof importVideoFromUrl;
   // Runs op while holding the instance input lock (non-reentrant; rejects with statusCode 409 when busy).
   withInputLock?: <T>(inst: Instance, op: () => Promise<T>) => Promise<T>;
   captureSessionFingerprint?: (inst: Instance) => Promise<SessionFingerprint>;
@@ -767,7 +799,15 @@ export const MCP_WRITE_TOOLS: Tool[] = [
         },
         path: {
           type: 'string',
-          description: 'Absolute path inside the instance. Must resolve under one of MCP_VIDEO_PATH_ROOTS (default /config/Desktop and /config/.woc-mcp); symlinks escaping those roots are rejected.',
+          description: 'Absolute path inside the instance. Must resolve under one of MCP_VIDEO_PATH_ROOTS (default /config/Desktop and /config/.woc-mcp); symlinks escaping those roots are rejected. Provide either path or video_token.',
+        },
+        file_token: {
+          type: 'string',
+          description: 'Token returned by woc_prepare_file (single use, 10 min). Provide either path or file_token.',
+        },
+        video_token: {
+          type: 'string',
+          description: 'Deprecated alias of file_token.',
         },
         expected_header_digest: {
           type: 'string',
@@ -797,10 +837,39 @@ export const MCP_WRITE_TOOLS: Tool[] = [
           description: 'Optional attachment-button Y in native display pixels (dialog mechanism only).',
         },
       },
-      required: ['instance_id', 'path', 'expected_header_digest'],
+      required: ['instance_id', 'expected_header_digest'],
       additionalProperties: false,
     },
     annotations: WRITE_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: 'woc_prepare_file',
+    description:
+      'Stage a file (video or other) for woc_send_video. Provide exactly one source: url (http/https, downloaded by the panel with SSRF guards, <= 100 MiB) or path (already inside the instance under MCP_VIDEO_PATH_ROOTS). Videos get extension/size/container/video-stream checks with ffprobe; other files only size/path checks. Returns a single-use video_token (10 min) plus bash-visible metadata. Does not touch the GUI. Requires MCP_ALLOW_WRITE=1.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        url: {
+          type: 'string',
+          description: 'http/https URL. Mutually exclusive with path.',
+        },
+        path: {
+          type: 'string',
+          description: 'Absolute path inside the instance. Mutually exclusive with url.',
+        },
+        display_name: {
+          type: 'string',
+          description: 'Optional file name shown in WeChat (defaults to the URL/path basename).',
+        },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: WRITE_NON_DESTRUCTIVE_ANNOTATIONS,
   },
 ];
 
@@ -870,6 +939,69 @@ class DraftStore {
       }
     }
     return count;
+  }
+}
+
+// ---------- Prepared video tokens (prepare → send), single-use, in-memory only ----------
+interface PreparedVideoEntry {
+  token: string;
+  instanceId: string;
+  path: string;
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  kind: FileKind;
+  createdAt: number;
+  expiresAt: number;
+}
+
+class VideoTokenStore {
+  private readonly entries = new Map<string, PreparedVideoEntry>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(opts: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+    this.ttlMs = opts.ttlMs ?? VIDEO_TOKEN_TTL_MS;
+    this.maxEntries = opts.maxEntries ?? MAX_VIDEO_TOKENS;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  private prune(ts: number): void {
+    for (const [t, e] of this.entries) if (ts > e.expiresAt) this.entries.delete(t);
+  }
+
+  create(instanceId: string, path: string, name: string, sizeBytes: number, sha256: string, kind: FileKind, token = randomBytes(16).toString('hex')): PreparedVideoEntry {
+    const ts = this.now();
+    this.prune(ts);
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    const entry: PreparedVideoEntry = {
+      token,
+      instanceId,
+      path,
+      name,
+      sizeBytes,
+      sha256,
+      kind,
+      createdAt: ts,
+      expiresAt: ts + this.ttlMs,
+    };
+    this.entries.set(token, entry);
+    return entry;
+  }
+
+  // 单次使用：取用即删除，避免同一 token 被重复发送。
+  consume(token: string, instanceId: string): { entry: PreparedVideoEntry } | { error: 'file_token_not_found' | 'file_token_expired' | 'file_token_instance_mismatch' } {
+    const entry = this.entries.get(token);
+    if (!entry) return { error: 'file_token_not_found' };
+    this.entries.delete(token);
+    if (this.now() > entry.expiresAt) return { error: 'file_token_expired' };
+    if (entry.instanceId !== instanceId) return { error: 'file_token_instance_mismatch' };
+    return { entry };
   }
 }
 
@@ -1049,6 +1181,7 @@ interface McpRuntimeState {
   allowWrite: boolean;
   allowAutoSend: boolean;
   videoPathRoots: string[];
+  videoStore: VideoTokenStore;
   editorMaxDiffPixels: number | null;
   confirmFocusCheck: boolean;
   draftStore: DraftStore;
@@ -1423,7 +1556,8 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       toolName === 'woc_discard_draft' ||
       toolName === 'woc_send_message' ||
       toolName === 'woc_send_image' ||
-      toolName === 'woc_send_video';
+      toolName === 'woc_send_video' ||
+      toolName === 'woc_prepare_file';
 
     // Strict feature gate: when MCP_ALLOW_WRITE !== '1', write tools (and their read-only companion) behave as unknown tools.
     if ((isWriteTool || toolName === 'woc_session_header') && !state.allowWrite) {
@@ -2965,13 +3099,141 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
           }
         }
 
+        case 'woc_prepare_file': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const hasUrl = args.url !== undefined;
+          const hasPath = args.path !== undefined;
+          if (hasUrl === hasPath) throw new Error('invalid_argument: provide exactly one of url or path');
+          if (hasUrl && (typeof args.url !== 'string' || args.url.length < 8 || args.url.length > 2048)) {
+            throw new Error('invalid_argument: url must be a string (8..2048 chars)');
+          }
+          if (hasPath && (typeof args.path !== 'string' || !args.path.startsWith('/') || args.path.length > 1024)) {
+            throw new Error('invalid_argument: path must be an absolute path inside the instance');
+          }
+          if (args.display_name !== undefined && typeof args.display_name !== 'string') {
+            throw new Error('invalid_argument: display_name must be a string');
+          }
+
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'instance_not_found', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupportedPrepare = unsupportedApp(toolName, inst, t0, true);
+          if (unsupportedPrepare) return unsupportedPrepare;
+          const runtime = await deps.instanceRuntime(inst);
+          if (runtime !== 'running') {
+            auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'instance_stopped', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'instance_stopped', instance_id: id, runtime }, true);
+          }
+
+          const runProbe = deps.probeFileInInstance ?? probeFileInInstance;
+          const token = randomBytes(16).toString('hex');
+          try {
+            let inspect: FileProbeResult;
+            let kind: FileKind;
+            if (hasUrl) {
+              const url = args.url as string;
+              const name = sanitizeFileName(
+                (args.display_name as string | undefined) || videoNameFromUrl(url),
+                'file.bin',
+              );
+              kind = kindForName(name);
+              const imported = await (deps.importVideoFromUrl ?? importVideoFromUrl)(url, {
+                maxBytes: MAX_VIDEO_SEND_BYTES,
+                allowPrivate: process.env.MCP_MEDIA_URL_ALLOW_PRIVATE === '1',
+              });
+              try {
+                if (!deps.uploadVideoToInstance) throw new Error('uploadVideoToInstance 未配置');
+                await deps.uploadVideoToInstance(
+                  inst,
+                  token,
+                  name,
+                  imported.sizeBytes,
+                  createReadStream(imported.filePath) as AsyncIterable<Buffer>,
+                );
+              } finally {
+                await unlink(imported.filePath).catch(() => {});
+              }
+              inspect = await runProbe(inst, {
+                path: `/config/.woc-mcp/${token}/${name}`,
+                allowedRoots: state.videoPathRoots,
+                maxBytes: MAX_VIDEO_SEND_BYTES,
+                kind,
+              });
+            } else {
+              kind = kindForName(args.path as string);
+              inspect = await runProbe(inst, {
+                path: args.path as string,
+                allowedRoots: state.videoPathRoots,
+                maxBytes: MAX_VIDEO_SEND_BYTES,
+                kind,
+              });
+            }
+
+            const entry = state.videoStore.create(
+              inst.id,
+              inspect.resolvedPath,
+              inspect.name,
+              inspect.sizeBytes,
+              inspect.sha256,
+              kind,
+              token,
+            );
+            auditWrite({
+              tool: toolName,
+              instance_id: id,
+              text_length: inspect.sizeBytes,
+              result: 'ok',
+              duration_ms: state.now() - t0,
+            });
+            return jsonTextResult({
+              ok: true,
+              instance_id: inst.id,
+              file_token: entry.token,
+              kind,
+              name: inspect.name,
+              path: inspect.resolvedPath,
+              size_bytes: inspect.sizeBytes,
+              sha256: inspect.sha256,
+              codec: inspect.codec,
+              format: inspect.format,
+              duration_sec: inspect.durationSec,
+              expires_at: new Date(entry.expiresAt).toISOString(),
+              message: kind === 'video' ? 'Prepared. Pass file_token to woc_send_video (single use, 10 min).' : 'Prepared as a generic file; woc_send_video will reject non-video tokens.',
+            });
+          } catch (e: any) {
+            if (e instanceof MediaImportError) {
+              auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: e.code, duration_ms: state.now() - t0 });
+              return jsonTextResult({ ok: false, error: e.code, instance_id: id, detail: e.message }, true);
+            }
+            if (e instanceof VideoSendError) {
+              auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: e.code, duration_ms: state.now() - t0 });
+              return jsonTextResult({ ok: false, error: e.code, instance_id: id, detail: e.message, dispatched: 'no' }, true);
+            }
+            throw e;
+          }
+        }
+
         case 'woc_send_video': {
           const id = requireInstanceId(args);
           logInstanceId = id;
-          const filePath = args.path;
-          if (typeof filePath !== 'string' || !filePath.startsWith('/') || filePath.length > 1024 || /[\0\r\n]/.test(filePath)) {
-            throw new Error('invalid_argument: path must be an absolute path inside the instance');
+          if (args.file_token !== undefined && args.video_token !== undefined) {
+            throw new Error('invalid_argument: provide only one of file_token or the deprecated video_token');
           }
+          const tokenValue = args.file_token !== undefined ? args.file_token : args.video_token;
+          const hasToken = typeof tokenValue === 'string' && tokenValue.length > 0;
+          const hasPathArg = args.path !== undefined;
+          if (hasToken === hasPathArg) throw new Error('invalid_argument: provide exactly one of path or file_token');
+          if (hasPathArg) {
+            if (typeof args.path !== 'string' || !args.path.startsWith('/') || args.path.length > 1024 || /[\0\r\n]/.test(args.path)) {
+              throw new Error('invalid_argument: path must be an absolute path inside the instance');
+            }
+          } else if (typeof tokenValue !== 'string' || !/^[a-f0-9]{32,64}$/.test(tokenValue)) {
+            throw new Error('invalid_argument: file_token must be the token returned by woc_prepare_file');
+          }
+          let filePath = hasPathArg ? (args.path as string) : '';
           const mechanismArg = args.mechanism === undefined ? 'drag' : args.mechanism;
           if (mechanismArg !== 'drag' && mechanismArg !== 'dialog' && mechanismArg !== 'clipboard') {
             throw new Error('invalid_argument: mechanism must be one of drag, dialog, clipboard');
@@ -2996,6 +3258,24 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
             return jsonTextResult(guard.payload);
           }
 
+          let tokenName: string | undefined;
+          if (hasToken) {
+            const got = state.videoStore.consume(tokenValue as string, id);
+            if ('error' in got) {
+              auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: got.error, duration_ms: state.now() - t0 });
+              return jsonTextResult({ ok: false, error: got.error, instance_id: id, message: 'Prepare a new file with woc_prepare_file.' }, true);
+            }
+            if (got.entry.kind !== 'video') {
+              auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'unsupported_video_content', duration_ms: state.now() - t0 });
+              return jsonTextResult(
+                { ok: false, error: 'unsupported_video_content', instance_id: id, message: 'This token was prepared as a generic file; woc_send_video only accepts video tokens.' },
+                true,
+              );
+            }
+            filePath = got.entry.path;
+            tokenName = got.entry.name;
+          }
+
           const winInfo = await deps.wechatWindowInfo(inst);
           const win = winInfo.wechatWindow;
           if (!win) {
@@ -3016,7 +3296,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
           if (!deps.captureSessionFingerprint) throw new Error('session fingerprint handler not configured');
           const capture = deps.captureSessionFingerprint;
           const dispatchVideo = deps.sendVideoInInstance ?? sendVideoInInstance;
-          const fileName = filePath.split('/').pop() || filePath;
+          const fileName = tokenName || filePath.split('/').pop() || filePath;
 
           try {
             // Pin the chat, dispatch the file and restore the pointer under ONE input lock.
@@ -3235,6 +3515,7 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
     allowWrite,
     allowAutoSend,
     videoPathRoots: videoPathRoots.length > 0 ? videoPathRoots : ['/config/Desktop', '/config/.woc-mcp'],
+    videoStore: new VideoTokenStore({ ttlMs: deps.videoTokenTtlMs, now }),
     editorMaxDiffPixels,
     confirmFocusCheck,
     draftStore: new DraftStore({ ttlMs: deps.draftTtlMs, now }),

@@ -828,6 +828,101 @@ export const VIDEO_SEND_SCRIPT = [
   'echo "unknown_mechanism" >&2; exit 16',
 ].join('\n');
 
+export type FileKind = 'video' | 'file';
+
+export interface FileProbeOptions {
+  path: string;
+  allowedRoots: string[];
+  maxBytes: number;
+  kind: FileKind;
+}
+
+export interface FileProbeResult {
+  resolvedPath: string;
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  codec: string;
+  format: string;
+  durationSec: number | null;
+}
+
+const FILE_PROBE_SCRIPT = [
+  'set -eu',
+  'path="$1"; roots="$2"; maxbytes="$3"; kind="$4"',
+  'command -v ffprobe >/dev/null 2>&1 || { echo "ffprobe 缺失，请先升级实例" >&2; exit 127; }',
+  'rp=$(readlink -f -- "$path" 2>/dev/null) || { echo "path_not_found" >&2; exit 11; }',
+  'root_ok=0',
+  'IFS=":" read -r -a root_list <<EOF',
+  '$roots',
+  'EOF',
+  'for r in "${root_list[@]}"; do',
+  '  [ -n "$r" ] || continue',
+  '  case "$rp" in "$r"/*) root_ok=1; break;; esac',
+  'done',
+  '[ "$root_ok" = "1" ] || { echo "path_not_allowed" >&2; exit 12; }',
+  '[ -f "$rp" ] || { echo "not_regular_file" >&2; exit 13; }',
+  'size=$(stat -c %s -- "$rp") || { echo "stat_failed" >&2; exit 13; }',
+  '[ "$size" -le "$maxbytes" ] || { echo "file_too_large" >&2; exit 14; }',
+  'codec=""; format=""; duration=""',
+  'if [ "$kind" = "video" ]; then',
+  '  case "${rp##*.}" in mp4|MP4|mov|MOV|m4v|M4V) ;; *) echo "unsupported_video_extension" >&2; exit 15;; esac',
+  '  codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 -- "$rp" 2>/dev/null | head -n1 || true)',
+  '  [ -n "$codec" ] || { echo "no_video_stream" >&2; exit 51; }',
+  '  format=$(ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 -- "$rp" 2>/dev/null | head -n1 || true)',
+  '  duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 -- "$rp" 2>/dev/null | head -n1 || true)',
+  'fi',
+  'sha=$(sha256sum -- "$rp" | cut -d" " -f1)',
+  'name=$(basename -- "$rp")',
+  'printf "NAME\t%s\n" "$name"',
+  'printf "SIZE\t%s\n" "$size"',
+  'printf "SHA\t%s\n" "$sha"',
+  'printf "CODEC\t%s\n" "$codec"',
+  'printf "FORMAT\t%s\n" "$format"',
+  'printf "DURATION\t%s\n" "${duration:-N/A}"',
+  'printf "PATH\t%s\n" "$rp"',
+].join('\n');
+
+const FILE_PROBE_EXIT_MAP: Record<number, [string, 'no' | 'unknown']> = {
+  11: ['video_path_not_found', 'no'],
+  12: ['video_path_not_allowed', 'no'],
+  13: ['video_not_regular_file', 'no'],
+  14: ['video_too_large', 'no'],
+  15: ['unsupported_video_extension', 'no'],
+  51: ['unsupported_video_content', 'no'],
+  127: ['video_tools_missing', 'no'],
+  124: ['video_probe_timeout', 'unknown'],
+  137: ['video_probe_timeout', 'unknown'],
+};
+
+// 校验实例内的文件并取元数据（视频额外跑 ffprobe），供 woc_prepare_file 使用。
+export async function probeFileInInstance(inst: Instance, opts: FileProbeOptions): Promise<FileProbeResult> {
+  const res = await execInputScript(
+    inst,
+    FILE_PROBE_SCRIPT,
+    ['woc-probe-file', opts.path, opts.allowedRoots.join(':'), String(opts.maxBytes), opts.kind],
+    30,
+  );
+  const lines = res.stdout.split(/\r?\n/);
+  const pick = (key: string) => lines.find((l) => l.startsWith(`${key}\t`))?.split('\t')[1];
+  if (res.exitCode !== 0) {
+    const [code, dispatched] = FILE_PROBE_EXIT_MAP[res.exitCode] ?? ['file_probe_failed', 'unknown'];
+    const detail = (res.stderr || res.stdout || `退出码 ${res.exitCode}`).trim().slice(0, 300);
+    throw new VideoSendError(code, dispatched, detail);
+  }
+  const size = Number(pick('SIZE'));
+  const durationRaw = pick('DURATION');
+  return {
+    resolvedPath: pick('PATH') || opts.path,
+    name: pick('NAME') || opts.path.split('/').pop() || 'video',
+    sizeBytes: Number.isFinite(size) ? size : 0,
+    sha256: pick('SHA') || '',
+    codec: pick('CODEC') || '',
+    format: pick('FORMAT') || '',
+    durationSec: durationRaw && durationRaw !== 'N/A' && Number.isFinite(Number(durationRaw)) ? Number(durationRaw) : null,
+  };
+}
+
 const VIDEO_SEND_EXIT_MAP: Record<number, [string, 'no' | 'unknown']> = {
   2: ['video_tools_missing', 'no'],
   4: ['wechat_not_focused', 'no'],

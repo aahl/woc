@@ -2020,6 +2020,19 @@ export async function uploadToInstance(inst: Instance, name: string, size: numbe
   await putFileStream(inst, TRANSFER_DIR, name, size, body);
 }
 
+// 视频导入的暂存目录：按 token 分子目录，避免和用户的中转文件混在一起。
+export const MEDIA_DIR = '/config/.woc-mcp';
+export async function uploadToInstanceMedia(
+  inst: Instance,
+  subdir: string,
+  name: string,
+  size: number,
+  body: AsyncIterable<Buffer>,
+): Promise<void> {
+  if (!/^[a-f0-9]{16,64}$/.test(subdir)) throw new Error('媒体子目录不合法');
+  await putFileStream(inst, `${MEDIA_DIR}/${subdir}`, name, size, body);
+}
+
 export interface TransferFile {
   name: string;
   size: number;

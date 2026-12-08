@@ -63,6 +63,7 @@
 | `woc_send_message` | 一次调用完成「文字粘贴 + 核对 + 回车」，**没有人工过目**；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
 | `woc_send_image` | 同上，发送一张图片（≤ 4 MiB），**没有人工过目**；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
 | `woc_send_video` | **实验性**：按 `mechanism` 派发实例里的视频文件（拖拽 / 文件对话框 / 剪贴板 URI）；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
+| `woc_prepare_file` | 把 URL 或实例内路径的文件校验后暂存，返回一次性 `file_token`（10 分钟）；视频会额外做 ffprobe 校验 | 微信 |
 
 发一条消息的完整流程是：截图确认要回复的会话 → `woc_session_header` 拿到标题摘要 → `woc_draft_reply`（带上 `expected_header_digest`）→ 人看过返回的截图、同意 → `woc_confirm_send`。
 
@@ -94,6 +95,17 @@
 **它放弃的只有一件事**：发送前没有人看内容。AI 起草什么就发什么，被提示注入的聊天内容可能诱导它发出你没想发的话。只在你明确接受这个风险、且能承担误发后果时开。
 
 ### 视频文件（实验性）
+
+### 文件来源：`woc_prepare_file`
+
+`woc_send_video` 的 `file_token`（或其 `path`）来自 `woc_prepare_file`；非视频文件会被 `woc_send_video` 拒绝（留给后续的文件发送工具）：
+
+- `url`：面板下载，逐跳校验解析出的 IP，默认只允许公网；`MCP_MEDIA_URL_ALLOW_PRIVATE=1` 才放开内网（NAS 文件服务），link-local / 云 metadata 永远拒绝。最多 3 次重定向、总时长 5 分钟、默认上限 100 MB
+- `path`：实例内已有文件，规则与 `woc_send_video` 相同
+- 两种来源都会在实例里跑 `ffprobe`：必须有视频流、容器为 mp4/mov、≤ 100 MB，并算 sha256
+- 返回 `file_token`、文件名、大小、`codec`、`format`、时长、sha256；token 一次性、10 分钟过期
+
+下载与校验都发生在碰 GUI 之前；`woc_send_video` 拿到 token 后只做派发。
 
 `woc_send_video` 只能发送**已经在实例里**的视频文件：路径必须解析到 `MCP_VIDEO_PATH_ROOTS`（默认 `/config/Desktop` 和 `/config/.woc-mcp`）下，普通文件、≤ 100 MiB、扩展名 mp4 / mov / m4v。给实例挂载了共享目录后，把该目录加进 `MCP_VIDEO_PATH_ROOTS` 即可。它不下载 URL，也不上传文件——先用面板的「文件传输」把文件传到实例桌面。
 
@@ -139,7 +151,8 @@
 | `MCP_AUTH_TOKEN` | 空（端点关闭） | Bearer 令牌 |
 | `MCP_ALLOW_WRITE` | `0` | `1` 开放写工具 |
 | `MCP_ALLOW_AUTO_SEND` | `0` | `1` 开放 `woc_send_message` / `woc_send_image` / `woc_send_video` 自动发送（需同时 `MCP_ALLOW_WRITE=1`） |
-| `MCP_VIDEO_PATH_ROOTS` | `/config/Desktop:/config/.woc-mcp` | `woc_send_video` 允许的实例内目录，冒号分隔 |
+| `MCP_VIDEO_PATH_ROOTS` | `/config/Desktop:/config/.woc-mcp` | `woc_send_video` / `woc_prepare_file` 允许的实例内目录，冒号分隔 |
+| `MCP_MEDIA_URL_ALLOW_PRIVATE` | `0` | `1` 允许 `woc_prepare_file` 从内网 URL 下载视频 |
 | `MCP_EDITOR_MAX_DIFF_PIXELS` | `0` | 输入框比对允许相差的像素数。一般不用动；只有确认发送总是被 `editor_fingerprint_mismatch` 拒绝、且确定没人改过草稿时才调大 |
 | `MCP_CONFIRM_FOCUS_CHECK` | 开 | `0` 关闭「焦点必须在微信主窗口」的检查 |
 
