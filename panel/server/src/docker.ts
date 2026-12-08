@@ -83,6 +83,10 @@ const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
 // #134：宿主内核禁用 IPv6（ipv6.disable=1）时，实例 nginx 默认配置里的 `listen [::]` 绑定失败，整个 nginx 起不来，
 // 远程桌面随之全挂，用户只能进容器手动 sed。同一内核下所有容器看到的 /proc/net/if_inet6 一致：内核禁用 IPv6 时
 // 该文件不存在（普通 Docker 网络只是在容器内关 IPv6，文件仍在、[::] 仍可绑定，不受影响）。也可用 WOC_DISABLE_IPV6 强制。
+// 实例启动分辨率：WOC_VNC_RESOLUTION=1836x884 之类；留空/非法则沿用 base 镜像的 1024x768。
+const VNC_RESOLUTION = /^\d{3,4}x\d{3,4}$/.test((process.env.WOC_VNC_RESOLUTION || '').trim())
+  ? (process.env.WOC_VNC_RESOLUTION || '').trim()
+  : '';
 const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || !existsSync('/proc/net/if_inet6');
 
 // 可选：给每个实例容器设内存上限（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
@@ -505,6 +509,7 @@ function envList(inst: Instance): string[] {
   if (getDesktopDark()) env.push('WOC_DARK=1');
   // baseimage 的 init-nginx 只看 DISABLE_IPV6 是否已设置，设了就删掉 `listen [::]`（每次启动重新生成配置，故须常驻于容器环境）
   if (NO_IPV6) env.push('DISABLE_IPV6=1');
+  if (VNC_RESOLUTION) env.push(`WOC_VNC_RESOLUTION=${VNC_RESOLUTION}`);
   return env;
 }
 

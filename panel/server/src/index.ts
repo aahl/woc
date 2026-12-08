@@ -365,6 +365,18 @@ app.get('/api/auth/me', async (req, reply) => {
   return { user: publicUser(u) };
 });
 
+// ---------- 公开的客户端配置 ----------
+// 只下发非敏感的显示设置：KasmVNC 的 resize 模式（WOC_VNC_RESIZE=remote|scale|off，默认 remote）。
+// 前端在挂载前取一次，避免先用默认值连一次 VNC、把远端分辨率改掉。
+const VNC_RESIZE_MODE = (() => {
+  const v = (process.env.WOC_VNC_RESIZE ?? '').trim().toLowerCase();
+  return v === 'scale' || v === 'off' || v === 'remote' ? v : 'remote';
+})();
+app.get('/api/client-config', async (_req, reply) => {
+  reply.header('Cache-Control', 'no-store, max-age=0');
+  return { vncResize: VNC_RESIZE_MODE };
+});
+
 // ---------- 版本与更新检测 ----------
 // 当前构建版本 + 缓存的「最新版」检测结果（后台每 6h 查一次 Docker Hub/GHCR）。任何登录用户可读。
 app.get('/api/version', async (req, reply) => {

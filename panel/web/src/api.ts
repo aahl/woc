@@ -1,3 +1,18 @@
+// 面板启动时下发的客户端配置（公开、无敏感信息）。目前只有 KasmVNC 的 resize 模式：
+// remote = 跟随浏览器改远端分辨率（历史行为）；scale = 只缩放显示、不改远端；off = 不缩放也不改。
+export type VncResizeMode = 'remote' | 'scale' | 'off';
+export const clientConfig: { vncResize: VncResizeMode } = { vncResize: 'remote' };
+export async function loadClientConfig(): Promise<void> {
+  try {
+    const c = await req<{ vncResize?: string }>('/api/client-config');
+    if (c.vncResize === 'remote' || c.vncResize === 'scale' || c.vncResize === 'off') {
+      clientConfig.vncResize = c.vncResize;
+    }
+  } catch {
+    /* 保持默认 remote */
+  }
+}
+
 export interface PanelUser {
   id: string;
   username: string;

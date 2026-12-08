@@ -169,6 +169,13 @@ RUN chmod 755 /woc/woc-drag-source.py && \
 COPY app-defs.sh app-ctl.sh /woc/
 RUN chmod 644 /woc/app-defs.sh && chmod 755 /woc/app-ctl.sh
 
+# 让面板可以通过 WOC_VNC_RESOLUTION 固定实例启动分辨率（留空则保持 base 的 1024x768）。
+# Xvnc 的参数写死在 base 镜像的 svc-kasmvnc/run 里，这里在构建期替换成可覆盖的默认值。
+RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
+    grep -qF -- '-geometry 1024x768' "$f"; \
+    sed -i 's#-geometry 1024x768#-geometry ${WOC_VNC_RESOLUTION:-1024x768}#' "$f"; \
+    grep -qF 'WOC_VNC_RESOLUTION' "$f"
+
 # openbox 会话启动时执行此脚本：等待微信就绪 + 常驻拉起微信 + 最小化自动复原看守
 COPY autostart /defaults/autostart
 RUN chmod 755 /defaults/autostart
