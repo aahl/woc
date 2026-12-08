@@ -48,9 +48,17 @@ def plain_root(root: Path) -> Path:
     return root / "plain"
 
 
+def tmp_dir(root: Path) -> Path:
+    """媒体解码产物目录（0700，文件 0600；由 media.py 负责过期清扫）。"""
+    path = root / "tmp"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
 def ensure_dirs(root: Path) -> None:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     plain_root(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_dir(root)
     os.chmod(root, 0o700)
 
 

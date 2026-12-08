@@ -14,7 +14,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from msgdb import query, store, sync as sync_mod
+from msgdb import media as media_mod, query, store, sync as sync_mod
 
 PREVIEW_LIMIT = 80
 ATUSER_RE = re.compile(r"<atuserlist>(.*?)</atuserlist>", re.S)
@@ -148,6 +148,9 @@ def collect(
                     preview = (summary or " ".join(text.split()))[:PREVIEW_LIMIT]
                 else:
                     preview = ""
+                media_info = None
+                if base_type in media_mod.IMAGE_TYPES or base_type in media_mod.VIDEO_TYPES:
+                    media_info = media_mod.peek(reader, files, chat, local_id)
                 out.append(
                     {
                         "chat": chat,
@@ -159,6 +162,7 @@ def collect(
                         "type": query.TYPE_LABELS.get(base_type, f"type_{base_type}"),
                         "preview": preview,
                         "mention_self": mention,
+                        **({"media": media_info} if media_info else {}),
                     }
                 )
             if len(rows) < PER_CHAT_LIMIT:

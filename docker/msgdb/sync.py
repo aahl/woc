@@ -1,6 +1,7 @@
 """扫描账号目录、解密、回放 WAL、写缓存、更新状态。
 
-只处理需要的库：session / contact / message_N（跳过 *_fts、*_resource 等）。
+只处理需要的库：session / contact / message_N（跳过 *_fts）与
+message/message_resource.db（媒体映射，见 doc §15）。
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from pathlib import Path
 from msgdb import crypto, store, wal
 
 MIB = 1024 * 1024
-WANTED_EXACT = {"session/session.db", "contact/contact.db"}
+WANTED_EXACT = {"session/session.db", "contact/contact.db", "message/message_resource.db"}
 
 
 def discover_accounts(files: Path) -> list[str]:

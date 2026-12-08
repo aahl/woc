@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from msgdb import crypto, query, sites, store, sync as sync_mod, watch
+from msgdb import crypto, media, query, sites, store, sync as sync_mod, watch
 
 
 def _emit(payload: dict, code: int = 0) -> int:
@@ -47,6 +47,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--force", action="store_true", help="忽略变更判定，全部重解")
     sp.add_argument("--cache-mb", type=int, default=512)
     sp.add_argument("--max-db-mb", type=int, default=1024)
+
+    mp_ = sub.add_parser("media", help="媒体定位（V2 图片解码，视频原路径）")
+    mp_.add_argument("action", choices=["locate"])
+    mp_.add_argument("--chat", required=True)
+    mp_.add_argument("--local-id", type=int, required=True)
+    mp_.add_argument("--account")
+    mp_.add_argument("--no-sync", action="store_true")
 
     wp = sub.add_parser("watch", help="增量监听新消息（事件流用）")
     wp.add_argument("--chat", action="append", required=True,
@@ -113,6 +120,17 @@ def main(argv: list[str] | None = None) -> int:
                     max_db_mb=args.max_db_mb,
                 )
             return _emit(result)
+
+        if args.cmd == "media":
+            reader = query.Reader(root, args.account)
+            try:
+                payload = media.locate(reader, files, root, args.chat, args.local_id,
+                                       do_sync=not args.no_sync)
+            except media.MediaError as exc:
+                return _emit({"ok": False, "error": exc.code, "message": exc.message}, 1)
+            finally:
+                reader.close()
+            return _emit({"ok": True, "chat": args.chat, "local_id": args.local_id, **payload})
 
         if args.cmd == "watch":
             chats: list[tuple[str, int]] = []
