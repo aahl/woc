@@ -127,6 +127,7 @@ import {
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
+import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget } from './msgdb.js';
 import {
   captureInstanceScreenshot,
   captureSessionFingerprint,
@@ -1526,6 +1527,44 @@ app.post('/api/admin/instances/:id/volume/extract', async (req, reply) => {
     }
   });
   return { ok: true, job: job.id };
+});
+
+// ---------- 聊天记录读取（读侧，仅管理员）：口令 / 状态 / 同步 / 清除 ----------
+// 口令只在这里出现，永远不做成 MCP 工具入参（会进模型上下文与客户端日志）。
+function msgdbReply(reply: any, res: { ok: boolean; error?: string; [k: string]: unknown }) {
+  if (res.ok) return res;
+  const code = res.error === 'instance_stopped' || res.error === 'msgdb_tools_missing' ? 409 : 400;
+  return reply.code(code).send(res);
+}
+
+app.get('/api/admin/instances/:id/msgdb/status', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbStatus(inst));
+});
+
+app.post('/api/admin/instances/:id/msgdb/passphrase', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const { passphrase } = (req.body as any) ?? {};
+  if (typeof passphrase !== 'string') return reply.code(400).send({ error: '缺少 passphrase' });
+  return msgdbReply(reply, await msgdbSetPassphrase(inst, passphrase.trim()));
+});
+
+app.post('/api/admin/instances/:id/msgdb/sync', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbSync(inst));
+});
+
+app.post('/api/admin/instances/:id/msgdb/forget', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbForget(inst));
 });
 
 // 整卷备份：流式下载 /config 为 .tar.gz
