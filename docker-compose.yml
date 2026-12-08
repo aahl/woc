@@ -57,6 +57,9 @@ services:
       # MCP 端点（给 AI 客户端用）：不填令牌就不开；写工具（点击 / 滚动 / 发微信）另需 MCP_ALLOW_WRITE=1。见 doc/MCP.md
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - MCP_ALLOW_WRITE=${MCP_ALLOW_WRITE:-0}
+      # 自动发送（粘贴 + 回车一次完成，无人工确认）：还需 MCP_ALLOW_WRITE=1，见 doc/MCP.md
+      - MCP_ALLOW_AUTO_SEND=${MCP_ALLOW_AUTO_SEND:-0}
+      - MCP_VIDEO_PATH_ROOTS=${MCP_VIDEO_PATH_ROOTS:-}
       # 一般不用填的两个微调项（见 doc/MCP.md「环境变量」）
       - MCP_EDITOR_MAX_DIFF_PIXELS=${MCP_EDITOR_MAX_DIFF_PIXELS:-}
       - MCP_CONFIRM_FOCUS_CHECK=${MCP_CONFIRM_FOCUS_CHECK:-}

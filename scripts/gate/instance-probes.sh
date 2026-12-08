@@ -54,8 +54,13 @@ if docker exec "$P" sh -c 'grep -q "WOC-IME" /usr/share/kasmvnc/www/assets/ui-*.
 
 # ⑥ 面板在实例里调用的命令都在（R5）：输入用 xdotool / xclip，MCP 的截图用 ffmpeg（基础镜像自带，没有单独安装），
 #    限时执行用 timeout。基础镜像哪天不带了，这里先报，而不是让用户看到「退出码 127」
-missing=$(docker exec "$P" sh -c 'for t in xdotool xclip ffmpeg timeout bash; do command -v "$t" >/dev/null 2>&1 || printf "%s " "$t"; done')
-[ -z "$missing" ] && note "⑥ xdotool / xclip / ffmpeg / timeout 都在" || bad "⑥ 实例镜像缺少命令：$missing"
+missing=$(docker exec "$P" sh -c 'for t in xdotool xclip python3 ffmpeg timeout bash; do command -v "$t" >/dev/null 2>&1 || printf "%s " "$t"; done')
+[ -z "$missing" ] && note "⑥ xdotool / xclip / python3 / ffmpeg / timeout 都在" || bad "⑥ 实例镜像缺少命令：$missing"
+if docker exec "$P" sh -c 'test -x /woc/woc-drag-source.py && python3 -c "import gi; gi.require_version(\"Gtk\", \"3.0\"); from gi.repository import Gtk"'; then
+  note "⑥ 视频拖放源（GTK3）可用"
+else
+  bad "⑥ 视频拖放源 /woc/woc-drag-source.py 或 GTK3 绑定缺失"
+fi
 
 # 本项目的启动钩子与桌面规则
 if docker exec "$P" test -x /custom-cont-init.d/03-woc-xlock; then note "X 显示锁清理钩子"; else bad "缺 X 显示锁清理钩子 03-woc-xlock"; fi

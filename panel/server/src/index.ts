@@ -138,6 +138,7 @@ import {
   pasteDraftImageInInstance,
   scrollInInstance,
   sendReturnInInstance,
+  sendVideoInInstance,
   wechatWindowInfo,
   withInstanceInputLock,
 } from './mcp-desktop.js';
@@ -2031,6 +2032,7 @@ registerMcp(app, {
   pasteDraftImageInInstance,
   clearInputInInstance,
   sendReturnInInstance,
+  sendVideoInInstance,
   withInputLock: withInstanceInputLock,
   captureSessionFingerprint,
   effectiveLimits: (inst) => effectiveLimits(inst),

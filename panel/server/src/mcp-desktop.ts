@@ -675,9 +675,209 @@ export async function scrollInInstance(
   }
 }
 
+// ---------- 视频消息发送（实验性）：三种派发机制，都只能确认「已派发」 ----------
+export type VideoSendMechanism = 'drag' | 'dialog' | 'clipboard';
+
+export interface VideoSendOptions {
+  path: string;
+  mechanism: VideoSendMechanism;
+  display: string;
+  winId: string;
+  dropX: number; // 拖放 / 粘贴目标（原生屏幕坐标）
+  dropY: number;
+  attachX: number; // 「文件」按钮（dialog 机制）
+  attachY: number;
+  maxBytes: number;
+  allowedRoots: string[]; // 允许的实例内目录前缀（共享目录可在这里放开）
+}
+
+export interface VideoSendResult {
+  mechanism: VideoSendMechanism;
+  stage: string;
+  sizeBytes: number;
+  resolvedPath: string;
+}
+
+// 视频发送失败：dispatched='no' 表示确定没有向界面发出任何输入（路径校验、缺少工具、找不到拖放源等）。
+export class VideoSendError extends Error {
+  readonly code: string;
+  readonly dispatched: 'no' | 'unknown';
+  constructor(code: string, dispatched: 'no' | 'unknown', message: string) {
+    super(message);
+    this.name = 'VideoSendError';
+    this.code = code;
+    this.dispatched = dispatched;
+  }
+}
+
+export const VIDEO_SEND_SCRIPT = [
+  'set -eu',
+  'path="$1"; mech="$2"; display="$3"; win="$4"; dropx="$5"; dropy="$6"; attachx="$7"; attachy="$8"; maxbytes="$9"; roots="${10}"',
+  'export DISPLAY="$display"',
+  'command -v xdotool >/dev/null 2>&1 || { echo "xdotool 缺失，请先升级实例" >&2; exit 127; }',
+  'command -v xclip >/dev/null 2>&1 || { echo "xclip 缺失，请先升级实例" >&2; exit 127; }',
+  // 路径/类型/体积校验：全部发生在任何输入之前
+  'rp=$(readlink -f -- "$path" 2>/dev/null) || { echo "path_not_found" >&2; exit 11; }',
+  'root_ok=0',
+  'IFS=":" read -r -a root_list <<EOF',
+  '$roots',
+  'EOF',
+  'for r in "${root_list[@]}"; do',
+  '  [ -n "$r" ] || continue',
+  '  case "$rp" in "$r"/*) root_ok=1; break;; esac',
+  'done',
+  '[ "$root_ok" = "1" ] || { echo "path_not_allowed" >&2; exit 12; }',
+  '[ -f "$rp" ] || { echo "not_regular_file" >&2; exit 13; }',
+  'size=$(stat -c %s -- "$rp") || { echo "stat_failed" >&2; exit 13; }',
+  '[ "$size" -le "$maxbytes" ] || { echo "file_too_large" >&2; exit 14; }',
+  'case "${rp##*.}" in mp4|MP4|mov|MOV|m4v|M4V) ;; *) echo "unsupported_video_extension" >&2; exit 15;; esac',
+  'printf "SIZE\\t%s\\n" "$size"',
+  'printf "PATH\\t%s\\n" "$rp"',
+  // 记住指针位置，结束后还原，避免把用户的鼠标留在聊天区
+  'eval "$(xdotool getmouselocation --shell 2>/dev/null | grep -E \'^(X|Y)=[0-9]+$\')" 2>/dev/null || { X=0; Y=0; }',
+  'ox=${X:-0}; oy=${Y:-0}',
+  'restore_pointer() { xdotool mousemove "$ox" "$oy" 2>/dev/null || true; }',
+  'xdotool windowactivate --sync "$win" 2>/dev/null || xdotool windowfocus "$win" 2>/dev/null || { echo "wechat_not_focused" >&2; exit 4; }',
+  'sleep 0.15',
+  'if [ "$mech" = "clipboard" ]; then',
+  '  printf "file://%s" "$rp" | xclip -selection clipboard -t text/uri-list',
+  '  sleep 0.15',
+  '  xdotool key --clearmodifiers ctrl+v',
+  '  sleep 0.4',
+  '  xdotool key --clearmodifiers Return',
+  '  echo "STAGE\tpaste_dispatched"',
+  '  exit 0',
+  'fi',
+  'if [ "$mech" = "drag" ]; then',
+  '  command -v python3 >/dev/null 2>&1 || { echo "python3 缺失，请先升级实例" >&2; exit 2; }',
+  '  [ -x /woc/woc-drag-source.py ] || { echo "拖放源缺失，请先升级实例" >&2; exit 2; }',
+  '  python3 /woc/woc-drag-source.py "$rp" >/dev/null 2>&1 &',
+  '  dpid=$!',
+  '  trap \'xdotool mouseup 1 2>/dev/null || true; kill "$dpid" 2>/dev/null || true; restore_pointer\' EXIT',
+  '  wid=""; i=0',
+  '  while [ $i -lt 30 ]; do',
+  '    wid=$(xdotool search --onlyvisible --class \'woc-drag-source\' 2>/dev/null | head -n1 || true)',
+  '    [ -n "$wid" ] || wid=$(xdotool search --onlyvisible --name \'woc-drag-source\' 2>/dev/null | head -n1 || true)',
+  '    [ -n "$wid" ] && break',
+  '    sleep 0.1; i=$((i+1))',
+  '  done',
+  '  [ -n "$wid" ] || { echo "drag_source_not_found" >&2; exit 41; }',
+  '  xdotool windowmove "$wid" 8 8 2>/dev/null || true',
+  '  eval "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null | grep -E \'^(X|Y|WIDTH|HEIGHT)=[0-9]+$\')"',
+  '  cx=$((X + WIDTH / 2)); cy=$((Y + HEIGHT / 2))',
+  '  xdotool mousemove "$cx" "$cy"; sleep 0.08',
+  '  xdotool mousedown 1',
+  '  i=0',
+  '  while [ $i -lt 15 ]; do',
+  '    i=$((i+1))',
+  '    tx=$((cx + (dropx - cx) * i / 15)); ty=$((cy + (dropy - cy) * i / 15))',
+  '    xdotool mousemove "$tx" "$ty"; sleep 0.02',
+  '  done',
+  '  xdotool mouseup 1',
+  // 拖放源在 drop 或取消后都会退出；退出只能说明拖拽会话结束，不能证明微信接受了文件
+  '  i=0; while kill -0 "$dpid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done',
+  '  kill "$dpid" 2>/dev/null || true',
+  '  trap - EXIT',
+  '  restore_pointer',
+  '  echo "STAGE\tdrag_dispatched"',
+  '  exit 0',
+  'fi',
+  'if [ "$mech" = "dialog" ]; then',
+  '  before=$(xdotool search --onlyvisible --name ".*" 2>/dev/null | sort || true)',
+  '  xdotool mousemove "$attachx" "$attachy"; sleep 0.05',
+  '  xdotool click 1',
+  '  dwid=""; i=0',
+  '  while [ $i -lt 20 ]; do',
+  '    sleep 0.1',
+  '    after=$(xdotool search --onlyvisible --name ".*" 2>/dev/null | sort || true)',
+  '    dwid=$(comm -13 <(printf "%s\\n" "$before") <(printf "%s\\n" "$after") 2>/dev/null | tail -n1 || true)',
+  '    [ -n "$dwid" ] && break',
+  '    i=$((i+1))',
+  '  done',
+  '  [ -n "$dwid" ] || { echo "attach_dialog_not_opened" >&2; exit 31; }',
+  '  eval "$(xdotool getwindowgeometry --shell "$dwid" 2>/dev/null | grep -E \'^(WIDTH|HEIGHT)=[0-9]+$\')"',
+  '  if [ "${WIDTH:-0}" -lt 300 ] || [ "${HEIGHT:-0}" -lt 200 ]; then echo "attachment_dialog_too_small" >&2; exit 31; fi',
+  '  xdotool windowactivate --sync "$dwid" 2>/dev/null || xdotool windowfocus "$dwid" 2>/dev/null || true',
+  '  sleep 0.15',
+  '  printf "%s" "$rp" | xclip -selection clipboard',
+  '  sleep 0.1',
+  '  xdotool key --clearmodifiers ctrl+a',
+  '  xdotool key --clearmodifiers ctrl+v',
+  '  sleep 0.2',
+  '  xdotool key --clearmodifiers Return',
+  '  i=0',
+  '  while [ $i -lt 30 ]; do',
+  '    if ! xdotool search --onlyvisible --name ".*" 2>/dev/null | grep -qx "$dwid"; then',
+  '      restore_pointer',
+  '      echo "STAGE\tdialog_closed"',
+  '      exit 0',
+  '    fi',
+  '    sleep 0.15; i=$((i+1))',
+  '  done',
+  '  restore_pointer',
+  '  echo "dialog_still_open_after_return" >&2',
+  '  exit 33',
+  'fi',
+  'echo "unknown_mechanism" >&2; exit 16',
+].join('\n');
+
+const VIDEO_SEND_EXIT_MAP: Record<number, [string, 'no' | 'unknown']> = {
+  2: ['video_tools_missing', 'no'],
+  4: ['wechat_not_focused', 'no'],
+  11: ['video_path_not_found', 'no'],
+  12: ['video_path_not_allowed', 'no'],
+  13: ['video_not_regular_file', 'no'],
+  14: ['video_too_large', 'no'],
+  15: ['unsupported_video_extension', 'no'],
+  16: ['unknown_mechanism', 'no'],
+  31: ['attach_dialog_not_opened', 'no'],
+  33: ['dialog_rejected_path', 'unknown'],
+  41: ['drag_source_not_found', 'no'],
+  124: ['video_send_timeout', 'unknown'],
+  137: ['video_send_timeout', 'unknown'],
+  127: ['video_tools_missing', 'no'],
+};
+
+// 发送视频：路径校验 → 按 mechanism 派发（drag / dialog / clipboard）→ 还原指针。
+// 三种机制都只能确认「输入已派发」，无法确认微信真的上传/发送成功。
+export async function sendVideoInInstance(inst: Instance, opts: VideoSendOptions): Promise<VideoSendResult> {
+  if (!/^:[0-9]+(\.[0-9]+)?$/.test(opts.display)) {
+    throw new Error('实例 DISPLAY 名称非法');
+  }
+  const res = await execInputScript(
+    inst,
+    VIDEO_SEND_SCRIPT,
+    [
+      'woc-send-video',
+      opts.path,
+      opts.mechanism,
+      opts.display,
+      opts.winId,
+      String(Math.round(opts.dropX)),
+      String(Math.round(opts.dropY)),
+      String(Math.round(opts.attachX)),
+      String(Math.round(opts.attachY)),
+      String(opts.maxBytes),
+      opts.allowedRoots.join(':'),
+    ],
+    28,
+  );
+  const lines = res.stdout.split(/\r?\n/);
+  const sizeLine = lines.find((l) => l.startsWith('SIZE\t'));
+  const pathLine = lines.find((l) => l.startsWith('PATH\t'));
+  const stageLine = lines.find((l) => l.startsWith('STAGE\t'));
+  const sizeBytes = sizeLine ? Number(sizeLine.split('\t')[1]) : 0;
+  const resolvedPath = pathLine ? pathLine.split('\t')[1] : opts.path;
+  if (res.exitCode === 0 && stageLine) {
+    return { mechanism: opts.mechanism, stage: stageLine.split('\t')[1], sizeBytes, resolvedPath };
+  }
+  const [code, dispatched] = VIDEO_SEND_EXIT_MAP[res.exitCode] ?? ['video_send_failed', 'unknown'];
+  const detail = (res.stderr || res.stdout || `退出码 ${res.exitCode}`).trim().slice(0, 300);
+  throw new VideoSendError(code, dispatched, detail);
+}
+
 // 检测坐标是否落入微信主窗口右下角「发送(S)」按钮防误触区（防止经 woc_click 绕过草稿确认链路）。
-export function isInSendButtonZone(x: number, y: number, win: WechatWindowRect | null): boolean {
-  if (!win) return false;
+export function isInSendButtonZone(x: number, y: number, win: WechatWindowRect | null): boolean {  if (!win) return false;
   return (
     x >= win.x + win.width - 160 &&
     x <= win.x + win.width &&

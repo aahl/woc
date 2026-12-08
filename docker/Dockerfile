@@ -44,6 +44,7 @@ RUN set -eux; \
         xz-utils \
         chromium="${CHROMIUM_VERSION}" \
         xdotool xclip \
+        python3 python3-gi gir1.2-gtk-3.0 \
         xwallpaper xsettingsd \
         # 微信原生版是 Qt 程序，依赖一组 xcb 平台库；libxcb-cursor0 由 Qt 动态 dlopen，ldd 查不到，需主动装。
         libatomic1 libxdamage1 libxkbcommon-x11-0 \
@@ -159,6 +160,9 @@ RUN set -eux; \
 # 微信下载/解压控制脚本（运行时由面板经 docker exec 触发，状态写入数据卷 /config/.woc-state）
 COPY wechat-ctl.sh /woc/wechat-ctl.sh
 RUN chmod 755 /woc/wechat-ctl.sh
+COPY woc-drag-source.py /woc/woc-drag-source.py
+RUN chmod 755 /woc/woc-drag-source.py && \
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
 
 # v1.2.0 多应用：应用定义（app-defs.sh，被 autostart/app-ctl 引用）+ 通用安装/状态控制（app-ctl.sh，
 # 微信委托回 wechat-ctl.sh、其它应用各自实现）。app-defs.sh 是被 source 的、不需可执行位。

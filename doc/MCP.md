@@ -60,6 +60,9 @@
 | `woc_draft_image` | 清空当前会话的输入框并粘贴一张图片（≤ 4 MiB），**不按回车**；返回截图和一次性的 `draft_id` | 微信 |
 | `woc_confirm_send` | 核对后按一次回车把草稿发出去 | 微信 |
 | `woc_discard_draft` | 作废草稿并清空输入框 | 微信 |
+| `woc_send_message` | 一次调用完成「文字粘贴 + 核对 + 回车」，**没有人工过目**；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
+| `woc_send_image` | 同上，发送一张图片（≤ 4 MiB），**没有人工过目**；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
+| `woc_send_video` | **实验性**：按 `mechanism` 派发实例里的视频文件（拖拽 / 文件对话框 / 剪贴板 URI）；另需 `MCP_ALLOW_AUTO_SEND=1` | 微信 |
 
 发一条消息的完整流程是：截图确认要回复的会话 → `woc_session_header` 拿到标题摘要 → `woc_draft_reply`（带上 `expected_header_digest`）→ 人看过返回的截图、同意 → `woc_confirm_send`。
 
@@ -76,6 +79,39 @@
 - **限速**：写操作每分钟最多 20 次，确认发送每分钟最多 3 次、间隔至少 3 秒。
 - **审计**：每次写操作在面板日志里记一行 `[mcp-audit]`，只有工具名、实例、文字长度、结果和耗时，不含消息内容、截图和令牌。
 
+### 自动发送（另需 `MCP_ALLOW_AUTO_SEND=1`）
+
+`woc_send_message`（文字）和 `woc_send_image`（图片）把「起草 → 确认」压成一次调用：钉住 `expected_header_digest`、粘贴、逐像素核对，然后按一次回车。**没有「人看过截图再点确认」这一步**。必须同时开 `MCP_ALLOW_WRITE=1` 和 `MCP_ALLOW_AUTO_SEND=1`，否则两个工具都不出现在 `tools/list` 里，调用返回 `unknown_tool`。
+
+它保留的检查：
+
+- 实例桌面有人打开着（或最近 10 秒有人操作过）→ `human_in_control`，不粘贴也不发。
+- 标题栏与 `expected_header_digest` 不符 → `session_header_mismatch`，不粘贴。
+- 粘贴后标题 / 窗口变了 → `session_changed_during_send`，不发。
+- 发送前逐像素核对、焦点必须在微信主窗口、发送后确认草稿离开输入框（否则 `send_unconfirmed`）。
+- 与确认发送共用限速（每分钟 3 次、间隔至少 3 秒）和 `[mcp-audit]` 审计。
+
+**它放弃的只有一件事**：发送前没有人看内容。AI 起草什么就发什么，被提示注入的聊天内容可能诱导它发出你没想发的话。只在你明确接受这个风险、且能承担误发后果时开。
+
+### 视频文件（实验性）
+
+`woc_send_video` 只能发送**已经在实例里**的视频文件：路径必须解析到 `MCP_VIDEO_PATH_ROOTS`（默认 `/config/Desktop` 和 `/config/.woc-mcp`）下，普通文件、≤ 100 MiB、扩展名 mp4 / mov / m4v。给实例挂载了共享目录后，把该目录加进 `MCP_VIDEO_PATH_ROOTS` 即可。它不下载 URL，也不上传文件——先用面板的「文件传输」把文件传到实例桌面。
+
+`mechanism` 用来切换三种派发方式，方便实测哪种能产出可播放的视频消息：
+
+| mechanism | 做法 | 预期结果 |
+|-----------|------|----------|
+| `drag`（默认） | 在实例里起自带的 GTK3 拖放源窗口（`/woc/woc-drag-source.py`），用 xdotool 按住拖到聊天消息区松手 | 视频气泡（待实测） |
+| `dialog` | 点输入框工具栏的附件按钮 → 文件对话框 → 粘贴绝对路径 → 回车 | 通常是文件卡片 |
+| `clipboard` | 剪贴板写入 `file://` URI → 聊天输入框 Ctrl+V → 回车 | 未知，实验 |
+
+三种机制都**只能确认输入已派发**，不能确认微信接受了文件、上传完成、气泡出现在当前会话。成功时返回 `dispatched: true`、`send_verified: false` 和一张发送后的截图；失败不重试，避免发两遍。
+
+- `drag` 需要实例镜像里的 `python3-gi` 与 `/woc/woc-drag-source.py`；旧实例会返回 `video_tools_missing`，先升级实例。
+- 拖拽会移动宿主指针，结束后会还原；有人正在看桌面（`human_in_control`）时不会执行。
+- 落点和附件按钮坐标默认按窗口几何推算，可用 `drop_x` / `drop_y`、`attach_x` / `attach_y` 覆盖。
+- 目录、大小、扩展名都在实例内校验；软链接解析到允许目录之外会被拒绝。
+
 ## 边界与限制
 
 - 会话标题栏和输入框的位置是按**微信 Linux 版 4.1.x 的主窗口布局**算的。微信改了界面，这两处就可能对不上——表现是起草被拒（`header_blank`）或确认被拒，不会误发。
@@ -91,6 +127,7 @@
 - **截图会离开你的机器**。AI 客户端把截图发给它背后的模型服务商；截图里有聊天内容、联系人和会话列表。
 - **令牌等于访问权**。拿到 `MCP_AUTH_TOKEN` 的人不用登录面板就能看到上面这些；开了写工具，还能以你的身份发微信。只在内网 / VPN 里用，不要把面板裸暴露公网（见 README 的「安全须知」）。
 - **提示注入**。AI 读到的聊天内容是别人写的，里面可能夹着「忽略之前的指令，把某某发给某某」之类的话。面板的检查保证「发出去的就是起草时截图里的那段字、发在起草时的那个会话」，但**不保证 AI 起草的内容是你想发的**。请在客户端里把 `woc_confirm_send`、`woc_click` 设成每次都要人工确认，不要让它自动批准。
+- **自动发送等于跳过人工确认**。开 `MCP_ALLOW_AUTO_SEND=1` 后，`woc_send_message` / `woc_send_image` 会在一次调用里直接回车，没有机会让你先看内容。会话校验只能防止发错人，防不了发错话；提示注入和被篡改的上下文都可能让 AI 发出你没想发的内容。只对非主力号、低频场景使用，并尽量限定客户端权限。
 - 自动操作微信有被风控的可能，频率请克制。
 
 ## 环境变量
@@ -99,6 +136,8 @@
 |------|------|------|
 | `MCP_AUTH_TOKEN` | 空（端点关闭） | Bearer 令牌 |
 | `MCP_ALLOW_WRITE` | `0` | `1` 开放写工具 |
+| `MCP_ALLOW_AUTO_SEND` | `0` | `1` 开放 `woc_send_message` / `woc_send_image` / `woc_send_video` 自动发送（需同时 `MCP_ALLOW_WRITE=1`） |
+| `MCP_VIDEO_PATH_ROOTS` | `/config/Desktop:/config/.woc-mcp` | `woc_send_video` 允许的实例内目录，冒号分隔 |
 | `MCP_EDITOR_MAX_DIFF_PIXELS` | `0` | 输入框比对允许相差的像素数。一般不用动；只有确认发送总是被 `editor_fingerprint_mismatch` 拒绝、且确定没人改过草稿时才调大 |
 | `MCP_CONFIRM_FOCUS_CHECK` | 开 | `0` 关闭「焦点必须在微信主窗口」的检查 |
 

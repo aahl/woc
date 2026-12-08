@@ -32,6 +32,8 @@ import {
   type ScreenshotOptions,
   type ScrollOptions,
   type SessionFingerprint,
+  type VideoSendOptions,
+  VideoSendError,
 } from '../src/mcp-desktop.js';
 import type { RuntimeState } from '../src/docker.js';
 import {
@@ -2297,6 +2299,346 @@ test('woc_list_videos and woc_inspect_video: keyframes, thumbnail fallback, WeCh
     assert.equal(badFrames.result.isError, true);
 
     assert.ok(logs.every((l) => !l.includes(fakeJpg.toString('base64'))));
+  } finally {
+    await srv.close();
+  }
+});
+
+// ---------- Auto-send (MCP_ALLOW_AUTO_SEND): one call pastes and presses Return ----------
+
+test('woc_send_message is hidden unless BOTH MCP_ALLOW_WRITE=1 and MCP_ALLOW_AUTO_SEND=1', async () => {
+  const cases: Array<[boolean, boolean, boolean]> = [
+    [true, false, false],
+    [false, true, false],
+    [true, true, true],
+  ];
+  for (const [allowWrite, allowAutoSend, visible] of cases) {
+    const srv = await buildMockMcpServer({ allowWrite, allowAutoSend });
+    try {
+      const rpc = async (id: number, method: string, params?: Record<string, unknown>) => {
+        const res = await rawHttp(`${srv.url}/mcp`, {
+          method: 'POST',
+          headers: MCP_HEADERS,
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
+        });
+        assert.equal(res.status, 200);
+        return JSON.parse(res.body);
+      };
+
+      const list = await rpc(1, 'tools/list');
+      const names = list.result.tools.map((t: any) => t.name);
+      for (const name of ['woc_send_message', 'woc_send_image', 'woc_send_video']) {
+        assert.equal(names.includes(name), visible, `${name} visible=${visible} allowWrite=${allowWrite} allowAutoSend=${allowAutoSend}`);
+      }
+      if (visible) {
+        const textTool = list.result.tools.find((t: any) => t.name === 'woc_send_message');
+        assert.equal(textTool.annotations.readOnlyHint, false);
+        assert.equal(textTool.annotations.destructiveHint, true);
+        assert.deepEqual(textTool.inputSchema.required, ['instance_id', 'text', 'expected_header_digest']);
+        const imageTool = list.result.tools.find((t: any) => t.name === 'woc_send_image');
+        assert.equal(imageTool.annotations.readOnlyHint, false);
+        assert.equal(imageTool.annotations.destructiveHint, true);
+        assert.deepEqual(imageTool.inputSchema.required, ['instance_id', 'image_base64', 'mime_type', 'expected_header_digest']);
+        const videoTool = list.result.tools.find((t: any) => t.name === 'woc_send_video');
+        assert.equal(videoTool.annotations.readOnlyHint, false);
+        assert.equal(videoTool.annotations.destructiveHint, true);
+        assert.deepEqual(videoTool.inputSchema.required, ['instance_id', 'path', 'expected_header_digest']);
+        assert.deepEqual(videoTool.inputSchema.properties.mechanism.enum, ['drag', 'dialog', 'clipboard']);
+      } else {
+        const unknownText = await rpc(2, 'tools/call', {
+          name: 'woc_send_message',
+          arguments: { instance_id: RUNNING_INST.id, text: 'hi', expected_header_digest: '0'.repeat(32) },
+        });
+        assert.equal(JSON.parse(unknownText.result.content[0].text).error, 'unknown_tool');
+        const unknownImage = await rpc(3, 'tools/call', {
+          name: 'woc_send_image',
+          arguments: { instance_id: RUNNING_INST.id, image_base64: makeTestPng(8, 8).toString('base64'), mime_type: 'image/png', expected_header_digest: '0'.repeat(32) },
+        });
+        assert.equal(JSON.parse(unknownImage.result.content[0].text).error, 'unknown_tool');
+        const unknownVideo = await rpc(4, 'tools/call', {
+          name: 'woc_send_video',
+          arguments: { instance_id: RUNNING_INST.id, path: '/config/Desktop/a.mp4', expected_header_digest: '0'.repeat(32) },
+        });
+        assert.equal(JSON.parse(unknownVideo.result.content[0].text).error, 'unknown_tool');
+      }
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+test('woc_send_message: pinned header, paste + single Return + post-send check, guards and rate limit', async () => {
+  let fakeNow = 1_700_000_000_000;
+  let viewers = 0;
+  let liveFingerprint = makeTestFingerprint();
+  const typed: string[] = [];
+  const keysSent: string[] = [];
+  let sendCalls = 0;
+  const headerSize = liveFingerprint.headerGray.length;
+
+  const srv = await buildMockMcpServer({
+    allowWrite: true,
+    allowAutoSend: true,
+    now: () => fakeNow,
+    rateLimits: {
+      writeWindowMs: 60_000,
+      writeMaxPerWindow: 40,
+      sendWindowMs: 60_000,
+      sendMaxPerWindow: 3,
+      sendMinIntervalMs: 0,
+    },
+    activeVncViewerCount: () => viewers,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    pasteDraftInInstance: async (_inst, text) => {
+      typed.push(text);
+      // Pasting fills the editor while the chat header stays the same.
+      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray });
+    },
+    sendReturnInInstance: async (_inst, windowId, opts) => {
+      keysSent.push('Return');
+      sendCalls++;
+      assert.equal(windowId, '10485776');
+      assert.equal(opts?.focusCheck, true);
+      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray, editorGray: emptyEditorGray() });
+    },
+    sleep: async () => {},
+    captureSessionFingerprint: async () => liveFingerprint,
+  });
+
+  const call = async (id: number, args: Record<string, unknown>) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_message', arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    // 1. Happy path: digest matches, text is pasted, one Return is pressed, editor empties afterwards.
+    const digest = liveFingerprint.headerDigest;
+    const ok1 = await call(1, { instance_id: RUNNING_INST.id, text: 'meeting at 3pm', expected_header_digest: digest });
+    const okPayload = JSON.parse(ok1.result.content[0].text);
+    assert.equal(okPayload.ok, true);
+    assert.equal(okPayload.sent, true);
+    assert.equal(okPayload.send_verified, true);
+    assert.deepEqual(typed, ['meeting at 3pm']);
+    assert.deepEqual(keysSent, ['Return']);
+
+    // 2. Header mismatch: another chat is open; nothing is pasted and Return is not pressed.
+    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(headerSize, 237, 1000, 240, 25) });
+    const mismatch = await call(2, { instance_id: RUNNING_INST.id, text: 'should not be typed', expected_header_digest: digest });
+    const mismatchPayload = JSON.parse(mismatch.result.content[0].text);
+    assert.equal(mismatchPayload.error, 'session_header_mismatch');
+    assert.deepEqual(typed, ['meeting at 3pm']);
+    assert.deepEqual(keysSent, ['Return']);
+
+    // 3. human_in_control aborts before pasting (and before the rate limiter is touched).
+    liveFingerprint = makeTestFingerprint();
+    viewers = 1;
+    const human = await call(3, { instance_id: RUNNING_INST.id, text: 'nope', expected_header_digest: liveFingerprint.headerDigest });
+    assert.equal(JSON.parse(human.result.content[0].text).error, 'human_in_control');
+    assert.equal(typed.length, 1);
+    assert.equal(sendCalls, 1);
+    viewers = 0;
+
+    // 4. Second send succeeds; the third attempt (including the rejected one) hits the send rate limit.
+    const digest2 = liveFingerprint.headerDigest;
+    const ok2 = await call(4, { instance_id: RUNNING_INST.id, text: 'second', expected_header_digest: digest2 });
+    assert.equal(JSON.parse(ok2.result.content[0].text).ok, true);
+    const limited = await call(5, { instance_id: RUNNING_INST.id, text: 'third', expected_header_digest: digest2 });
+    const limitedPayload = JSON.parse(limited.result.content[0].text);
+    assert.equal(limitedPayload.error, 'rate_limited');
+    assert.equal(limitedPayload.limit_scope, 'confirm_send');
+    assert.equal(sendCalls, 2);
+
+    // 5. Audit lines exist for each attempt but never contain the message text.
+    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]'));
+    assert.ok(auditLines.some((l) => l.includes('"tool":"woc_send_message"') && l.includes('"result":"ok"')));
+    assert.ok(auditLines.every((l) => !l.includes('meeting at 3pm') && !l.includes('should not be typed')));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('woc_send_image auto-sends one pasted image under the pinned chat', async () => {
+  let liveFingerprint = makeTestFingerprint();
+  const pasted: Array<{ mime: string; bytes: number }> = [];
+  const keysSent: string[] = [];
+  const png = makeTestPng(8, 8);
+  const headerSize = liveFingerprint.headerGray.length;
+
+  const srv = await buildMockMcpServer({
+    allowWrite: true,
+    allowAutoSend: true,
+    now: () => 1_700_000_000_000,
+    rateLimits: { sendMaxPerWindow: 5, sendMinIntervalMs: 0 },
+    activeVncViewerCount: () => 0,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    pasteDraftImageInInstance: async (_inst, mime, buf) => {
+      pasted.push({ mime, bytes: buf.length });
+      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray });
+    },
+    sendReturnInInstance: async () => {
+      keysSent.push('Return');
+      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray, editorGray: emptyEditorGray() });
+    },
+    sleep: async () => {},
+    captureSessionFingerprint: async () => liveFingerprint,
+  });
+
+  const call = async (id: number, args: Record<string, unknown>) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_image', arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    const digest = liveFingerprint.headerDigest;
+
+    // 1. Happy path: image pasted and one Return pressed.
+    const okRes = await call(1, { instance_id: RUNNING_INST.id, image_base64: png.toString('base64'), mime_type: 'image/png', expected_header_digest: digest });
+    const okPayload = JSON.parse(okRes.result.content[0].text);
+    assert.equal(okPayload.ok, true);
+    assert.equal(okPayload.sent, true);
+    assert.equal(okPayload.send_verified, true);
+    assert.deepEqual(pasted, [{ mime: 'image/png', bytes: png.length }]);
+    assert.deepEqual(keysSent, ['Return']);
+
+    // 2. Header mismatch: nothing is pasted.
+    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(headerSize, 237, 1000, 240, 25) });
+    const mismatch = await call(2, { instance_id: RUNNING_INST.id, image_base64: png.toString('base64'), mime_type: 'image/png', expected_header_digest: digest });
+    assert.equal(JSON.parse(mismatch.result.content[0].text).error, 'session_header_mismatch');
+    assert.equal(pasted.length, 1);
+
+    // 3. Signature mismatch is rejected before anything reaches the instance.
+    liveFingerprint = makeTestFingerprint();
+    const badSig = await call(3, {
+      instance_id: RUNNING_INST.id,
+      image_base64: Buffer.from('this is not a png').toString('base64'),
+      mime_type: 'image/png',
+      expected_header_digest: liveFingerprint.headerDigest,
+    });
+    assert.equal(badSig.result.isError, true);
+    assert.match(JSON.parse(badSig.result.content[0].text).error, /invalid_argument/);
+    assert.equal(pasted.length, 1);
+    assert.equal(keysSent.length, 1);
+
+    // 4. Audit records image byte length, never the base64 payload.
+    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]'));
+    assert.ok(auditLines.some((l) => l.includes('"tool":"woc_send_image"') && l.includes('"result":"ok"')));
+    assert.ok(auditLines.every((l) => !l.includes(png.toString('base64'))));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('woc_send_video: mechanism switch, header pin, human guard, dispatch-only semantics', async () => {
+  let viewers = 0;
+  let liveFingerprint = makeTestFingerprint();
+  const dispatched: VideoSendOptions[] = [];
+  let failWith: Error | null = null;
+
+  const srv = await buildMockMcpServer({
+    allowWrite: true,
+    allowAutoSend: true,
+    now: () => 1_700_000_000_000,
+    rateLimits: { sendMaxPerWindow: 10, sendMinIntervalMs: 0 },
+    activeVncViewerCount: () => viewers,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    captureSessionFingerprint: async () => liveFingerprint,
+    sendVideoInInstance: async (_inst, opts) => {
+      if (failWith) throw failWith;
+      dispatched.push(opts);
+      return { mechanism: opts.mechanism, stage: `${opts.mechanism}_dispatched`, sizeBytes: 12345, resolvedPath: opts.path };
+    },
+  });
+
+  const call = async (id: number, args: Record<string, unknown>) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_video', arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    const digest = liveFingerprint.headerDigest;
+
+    // 1. drag (default) -> dispatched, never sent=true.
+    const drag = await call(1, { instance_id: RUNNING_INST.id, path: '/config/Desktop/clip.mp4', expected_header_digest: digest });
+    const dragPayload = JSON.parse(drag.result.content.find((c: any) => c.type === 'text').text);
+    assert.equal(dragPayload.ok, true);
+    assert.equal(dragPayload.dispatched, true);
+    assert.equal(dragPayload.send_verified, false);
+    assert.equal(dragPayload.sent, undefined);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].mechanism, 'drag');
+    assert.equal(dispatched[0].winId, '10485776');
+    assert.equal(dispatched[0].display, ':1');
+    assert.deepEqual(dispatched[0].allowedRoots, ['/config/Desktop', '/config/.woc-mcp']);
+    assert.ok(dispatched[0].dropX > 0 && dispatched[0].dropX < 1836);
+    assert.ok(dispatched[0].dropY > 0 && dispatched[0].dropY < 884);
+    assert.ok(drag.result.content.some((c: any) => c.type === 'image'));
+
+    // 2. dialog mechanism is forwarded with explicit attach point.
+    const dialog = await call(2, {
+      instance_id: RUNNING_INST.id,
+      path: '/config/Desktop/other.mov',
+      expected_header_digest: digest,
+      mechanism: 'dialog',
+      attach_x: 400,
+      attach_y: 840,
+    });
+    assert.equal(JSON.parse(dialog.result.content.find((c: any) => c.type === 'text').text).ok, true);
+    assert.equal(dispatched[1].mechanism, 'dialog');
+    assert.equal(dispatched[1].attachX, 400);
+    assert.equal(dispatched[1].attachY, 840);
+
+    // 3. clipboard mechanism.
+    const clip = await call(3, { instance_id: RUNNING_INST.id, path: '/config/Desktop/c.mp4', expected_header_digest: digest, mechanism: 'clipboard' });
+    assert.equal(JSON.parse(clip.result.content.find((c: any) => c.type === 'text').text).ok, true);
+    assert.equal(dispatched[2].mechanism, 'clipboard');
+
+    // 4. Header mismatch: no dispatch.
+    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(liveFingerprint.headerGray.length, 237, 1000, 240, 25) });
+    const mismatch = await call(4, { instance_id: RUNNING_INST.id, path: '/config/Desktop/x.mp4', expected_header_digest: digest });
+    assert.equal(JSON.parse(mismatch.result.content[0].text).error, 'session_header_mismatch');
+    assert.equal(dispatched.length, 3);
+
+    // 5. human_in_control: no dispatch.
+    liveFingerprint = makeTestFingerprint();
+    viewers = 1;
+    const human = await call(5, { instance_id: RUNNING_INST.id, path: '/config/Desktop/x.mp4', expected_header_digest: liveFingerprint.headerDigest });
+    assert.equal(JSON.parse(human.result.content[0].text).error, 'human_in_control');
+    assert.equal(dispatched.length, 3);
+    viewers = 0;
+
+    // 6. VideoSendError maps to a stable error code and no retry.
+    failWith = new VideoSendError('video_path_not_allowed', 'no', 'path_not_allowed');
+    const blocked = await call(6, { instance_id: RUNNING_INST.id, path: '/etc/passwd', expected_header_digest: liveFingerprint.headerDigest });
+    const blockedPayload = JSON.parse(blocked.result.content[0].text);
+    assert.equal(blockedPayload.error, 'video_path_not_allowed');
+    assert.equal(blockedPayload.dispatched, 'no');
+    assert.equal(blocked.result.isError, undefined);
+    failWith = null;
+
+    // 7. Invalid mechanism / missing digest are rejected before guards.
+    const badMech = await call(7, { instance_id: RUNNING_INST.id, path: '/config/Desktop/a.mp4', expected_header_digest: liveFingerprint.headerDigest, mechanism: 'carrier-pigeon' });
+    assert.equal(badMech.result.isError, true);
+    assert.match(JSON.parse(badMech.result.content[0].text).error, /invalid_argument/);
+
+    // 8. Audit records the tool and byte size, never the file path.
+    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]') && l.includes('woc_send_video'));
+    assert.ok(auditLines.some((l) => l.includes('"result":"ok"')));
+    assert.ok(auditLines.every((l) => !l.includes('/config/Desktop/')));
   } finally {
     await srv.close();
   }

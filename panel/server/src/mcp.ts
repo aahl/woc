@@ -38,6 +38,11 @@ import {
   type WechatVideoInspectResult,
   type WechatVideoItem,
   type WechatWindowInfo,
+  type VideoSendMechanism,
+  type VideoSendOptions,
+  type VideoSendResult,
+  VideoSendError,
+  sendVideoInInstance,
 } from './mcp-desktop.js';
 import { DIAG_RANGES, filterSince, rangeToMs } from './logs.js';
 
@@ -79,6 +84,33 @@ function hasValidImageSignature(mime: string, b: Buffer): boolean {
   if (mime === 'image/bmp') return b.length >= 26 && b.toString('ascii', 0, 2) === 'BM';
   return false;
 }
+
+// Validate base64 image arguments shared by woc_draft_image and woc_send_image.
+function parseDraftImageArgs(args: Record<string, unknown>): { mimeType: string; imageBuf: Buffer; imageBytes: number } {
+  const mimeType = args.mime_type;
+  if (typeof mimeType !== 'string' || !(ALLOWED_IMAGE_MIMES as readonly string[]).includes(mimeType)) {
+    throw new Error(`invalid_argument: mime_type must be one of ${ALLOWED_IMAGE_MIMES.join(', ')}`);
+  }
+  const rawB64 = args.image_base64;
+  if (typeof rawB64 !== 'string' || rawB64.trim().length === 0) {
+    throw new Error('invalid_argument: image_base64 must be a non-empty base64 string');
+  }
+  const cleanB64 = rawB64.replace(/\s+/g, '');
+  if (cleanB64.length > Math.ceil((MAX_DRAFT_IMAGE_BYTES * 4) / 3) + 4) {
+    throw new Error(`invalid_argument: image exceeds ${MAX_DRAFT_IMAGE_BYTES} bytes`);
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64) || cleanB64.length % 4 !== 0) {
+    throw new Error('invalid_argument: image_base64 is not valid base64');
+  }
+  const imageBuf = Buffer.from(cleanB64, 'base64');
+  if (imageBuf.length === 0 || imageBuf.length > MAX_DRAFT_IMAGE_BYTES) {
+    throw new Error(`invalid_argument: decoded image must be 1..${MAX_DRAFT_IMAGE_BYTES} bytes`);
+  }
+  if (!hasValidImageSignature(mimeType, imageBuf)) {
+    throw new Error('invalid_argument: image content does not match mime_type signature');
+  }
+  return { mimeType, imageBuf, imageBytes: imageBuf.length };
+}
 const MAX_LOG_TAIL = 500;
 const MAX_LOG_BYTES = 64 * 1024; // 64 KiB cap on returned log text
 const DEFAULT_SCREENSHOT_MAX_WIDTH = 1280;
@@ -100,6 +132,7 @@ const DEFAULT_WRITE_MAX_PER_WINDOW = 20;
 const DEFAULT_SEND_WINDOW_MS = 60_000;
 const DEFAULT_SEND_MAX_PER_WINDOW = 3;
 const DEFAULT_SEND_MIN_INTERVAL_MS = 3_000;
+const MAX_VIDEO_SEND_BYTES = 100 * 1024 * 1024; // 100 MiB cap on a video file dispatched from the instance
 
 export interface ControlLockInfo {
   active: boolean;
@@ -118,6 +151,7 @@ export interface WriteRateLimitConfig {
 export interface McpDeps {
   authToken?: string;
   allowWrite?: boolean;
+  allowAutoSend?: boolean;
   allowedHosts: string[];
   panelVersion: string;
   dockerHealthy: () => Promise<boolean>;
@@ -146,6 +180,7 @@ export interface McpDeps {
   clearInputInInstance?: (inst: Instance) => Promise<void>;
   // Presses Return once after checking the WeChat main window is still active. Must NOT take the input lock itself.
   sendReturnInInstance?: (inst: Instance, expectedWindowId: string, opts?: { focusCheck?: boolean }) => Promise<void>;
+  sendVideoInInstance?: (inst: Instance, opts: VideoSendOptions) => Promise<VideoSendResult>;
   // Runs op while holding the instance input lock (non-reentrant; rejects with statusCode 409 when busy).
   withInputLock?: <T>(inst: Instance, op: () => Promise<T>) => Promise<T>;
   captureSessionFingerprint?: (inst: Instance) => Promise<SessionFingerprint>;
@@ -658,6 +693,115 @@ export const MCP_WRITE_TOOLS: Tool[] = [
     },
     annotations: WRITE_IDEMPOTENT_ANNOTATIONS,
   },
+  {
+    name: 'woc_send_message',
+    description:
+      'WeChat instances only. Auto-send mode (requires MCP_ALLOW_WRITE=1 AND MCP_ALLOW_AUTO_SEND=1; not listed otherwise). Pins the open chat to expected_header_digest, pastes text and presses Return once in a single call, with NO human review step. It still refuses when a human is viewing/controlling the instance, when the header digest does not match, when the chat/editor changes between paste and Return, and when the send rate limit is hit. Returns send_verified=true only when the draft left the input box; never retries and never re-pastes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        text: {
+          type: 'string',
+          minLength: 1,
+          maxLength: MAX_DRAFT_TEXT_CHARS,
+          description: `Message text to send (1-${MAX_DRAFT_TEXT_CHARS} chars, plain text only).`,
+        },
+        expected_header_digest: {
+          type: 'string',
+          pattern: '^[0-9a-f]{32}$',
+          description:
+            'Required. header_digest from woc_session_header for the chat this message is meant for. If another chat is open, the call fails with session_header_mismatch and nothing is pasted.',
+        },
+      },
+      required: ['instance_id', 'text', 'expected_header_digest'],
+      additionalProperties: false,
+    },
+    annotations: WRITE_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: 'woc_send_image',
+    description:
+      'WeChat instances only. Auto-send image variant (requires MCP_ALLOW_WRITE=1 AND MCP_ALLOW_AUTO_SEND=1; not listed otherwise). Pins the open chat to expected_header_digest, pastes one image (png/jpeg/gif/webp/bmp, <= 4 MiB decoded) and presses Return once in a single call, with NO human review step. Same refusal rules as woc_send_message: human_in_control, header mismatch, chat/editor changes after paste, send rate limit. Returns send_verified=true only when the draft left the input box; never retries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        image_base64: {
+          type: 'string',
+          description: `Base64 image payload (decoded size 1..${MAX_DRAFT_IMAGE_BYTES} bytes).`,
+        },
+        mime_type: {
+          type: 'string',
+          enum: [...ALLOWED_IMAGE_MIMES],
+          description: 'Image MIME type; the bytes must match this signature.',
+        },
+        expected_header_digest: {
+          type: 'string',
+          pattern: '^[0-9a-f]{32}$',
+          description:
+            'Required. header_digest from woc_session_header for the chat this image is meant for. If another chat is open, the call fails with session_header_mismatch and nothing is pasted.',
+        },
+      },
+      required: ['instance_id', 'image_base64', 'mime_type', 'expected_header_digest'],
+      additionalProperties: false,
+    },
+    annotations: WRITE_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: 'woc_send_video',
+    description:
+      'WeChat instances only. EXPERIMENTAL auto-send video (requires MCP_ALLOW_WRITE=1 AND MCP_ALLOW_AUTO_SEND=1; not listed otherwise). Pins expected_header_digest, then dispatches one video file that ALREADY exists inside the instance (path under /config/Desktop or /config/.woc-mcp, <= 100 MiB) using the selected mechanism. mechanism="drag" uses the built-in GTK3 drag source + xdotool and is intended to produce a playable video message; "dialog" drives the attachment file dialog (usually a FILE CARD, useful for calibration); "clipboard" pastes a file URI (experimental). None of the three can prove WeChat accepted or uploaded the file: a successful call returns dispatched=true and a post-action screenshot, never sent=true. No retry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        path: {
+          type: 'string',
+          description: 'Absolute path inside the instance. Must resolve under one of MCP_VIDEO_PATH_ROOTS (default /config/Desktop and /config/.woc-mcp); symlinks escaping those roots are rejected.',
+        },
+        expected_header_digest: {
+          type: 'string',
+          pattern: '^[0-9a-f]{32}$',
+          description: 'Required. header_digest from woc_session_header for the chat this video is meant for.',
+        },
+        mechanism: {
+          type: 'string',
+          enum: ['drag', 'dialog', 'clipboard'],
+          default: 'drag',
+          description: 'Dispatch mechanism. drag = playable video message attempt (built-in GTK3 drag source); dialog = attachment file dialog (usually file card); clipboard = file-URI paste (experimental).',
+        },
+        drop_x: {
+          type: 'integer',
+          description: 'Optional drop target X in native display pixels (default: 55% of the WeChat window width).',
+        },
+        drop_y: {
+          type: 'integer',
+          description: 'Optional drop target Y in native display pixels (default: 45% of the WeChat window height).',
+        },
+        attach_x: {
+          type: 'integer',
+          description: 'Optional attachment-button X in native display pixels (dialog mechanism only; default derives from the window layout).',
+        },
+        attach_y: {
+          type: 'integer',
+          description: 'Optional attachment-button Y in native display pixels (dialog mechanism only).',
+        },
+      },
+      required: ['instance_id', 'path', 'expected_header_digest'],
+      additionalProperties: false,
+    },
+    annotations: WRITE_DESTRUCTIVE_ANNOTATIONS,
+  },
 ];
 
 // ---------- Bounded In-Memory Draft Store (NEVER stores message plaintext) ----------
@@ -903,6 +1047,8 @@ function parseScreenshotArgs(args: Record<string, unknown>, allowCrop = true): S
 
 interface McpRuntimeState {
   allowWrite: boolean;
+  allowAutoSend: boolean;
+  videoPathRoots: string[];
   editorMaxDiffPixels: number | null;
   confirmFocusCheck: boolean;
   draftStore: DraftStore;
@@ -912,7 +1058,10 @@ interface McpRuntimeState {
 
 function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
   const log = deps.log ?? ((line: string) => console.log(line));
-  const activeTools = state.allowWrite ? [...MCP_TOOLS, ...MCP_WRITE_TOOLS] : MCP_TOOLS;
+  const writeTools = state.allowWrite
+    ? MCP_WRITE_TOOLS.filter((t) => state.allowAutoSend || (t.name !== 'woc_send_message' && t.name !== 'woc_send_image' && t.name !== 'woc_send_video'))
+    : [];
+  const activeTools = [...MCP_TOOLS, ...writeTools];
 
   const auditWrite = (entry: {
     tool: string;
@@ -1078,8 +1227,184 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
     return { ok: true };
   };
 
+  // Re-verify a pinned session, press Return exactly once, then check the draft left the input box.
+  // Caller MUST hold the instance input lock; never re-pastes and never retries.
+  const sendPinnedDraftUnderLock = async (
+    inst: Instance,
+    fingerprint: SessionFingerprint,
+    textLength: number,
+    auditResult: (result: 'ok' | 'rejected' | 'error', error?: string) => void,
+  ): Promise<ToolResult> => {
+    if (!deps.captureSessionFingerprint || !deps.sendReturnInInstance) {
+      throw new Error('send handlers not configured');
+    }
+    const capture = deps.captureSessionFingerprint;
+    const sendReturn = deps.sendReturnInInstance;
+    const maxSamples = Math.max(1, deps.confirmMaxSamples ?? DEFAULT_CONFIRM_MAX_SAMPLES);
+    const sampleDelayMs = Math.max(0, deps.confirmSampleDelayMs ?? DEFAULT_CONFIRM_SAMPLE_DELAY_MS);
+    const settleMs = Math.max(0, deps.postSendSettleMs ?? DEFAULT_POST_SEND_SETTLE_MS);
+    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const editorMaxDiff = state.editorMaxDiffPixels;
+    const residualMeta = RESIDUAL_DRAFT_META;
+
+    let samplesTaken = 0;
+    let finalCmp: FingerprintComparison | null = null;
+    let bestCmp: FingerprintComparison | null = null;
+
+    for (let attempt = 1; attempt <= maxSamples; attempt++) {
+      if (attempt > 1 && sampleDelayMs > 0) {
+        await sleep(sampleDelayMs);
+      }
+      const liveFp = await capture(inst);
+      const attemptCmp = compareSessionFingerprints(fingerprint, liveFp, {
+        editorMaxDiffPixels: editorMaxDiff,
+      });
+      samplesTaken = attempt;
+
+      // Geometry or header mismatch aborts immediately on ANY sample (zero tolerance).
+      if (
+        attemptCmp.reason === 'window_geometry_mismatch' ||
+        attemptCmp.reason === 'session_fingerprint_mismatch'
+      ) {
+        finalCmp = attemptCmp;
+        break;
+      }
+
+      if (!bestCmp || attemptCmp.editorCheck.diffPixels < bestCmp.editorCheck.diffPixels) {
+        bestCmp = attemptCmp;
+      }
+
+      // Early exit as soon as header matches (0px) and editor diff is within threshold.
+      if (attemptCmp.match) {
+        finalCmp = attemptCmp;
+        break;
+      }
+    }
+
+    const cmp = finalCmp ?? bestCmp!;
+    if (!cmp.match) {
+      const errCode = cmp.reason ?? 'session_fingerprint_mismatch';
+      auditResult('rejected', errCode);
+      return jsonTextResult({
+        ok: false,
+        error: errCode,
+        instance_id: inst.id,
+        detail: cmp.detail,
+        samples_taken: samplesTaken,
+        header_check: formatHeaderCheck(cmp.headerCheck),
+        editor_check: formatEditorCheck(cmp.editorCheck),
+        ...residualMeta,
+        message: 'Active chat window, header, or editor changed since the message was pinned; send aborted.',
+      });
+    }
+
+    // Sampling takes up to ~1.3s: re-check right before the key press that a human did not arrive meanwhile.
+    const human = humanInControl(inst);
+    if (human) {
+      auditResult('rejected', 'human_in_control');
+      return jsonTextResult({ ...human, sent: false, ...residualMeta });
+    }
+
+    // Send ONE Return key — NEVER re-paste and NEVER auto-retry on failure.
+    try {
+      await sendReturn(inst, fingerprint.wechatWindow.id, { focusCheck: state.confirmFocusCheck });
+    } catch (e: any) {
+      if (e instanceof InputCommandError && e.dispatched === 'no') {
+        auditResult('rejected', e.code);
+        return jsonTextResult({
+          ok: false,
+          error: e.code,
+          instance_id: inst.id,
+          sent: false,
+          detail: e.message,
+          ...residualMeta,
+          message:
+            'Return was NOT pressed (for focus_mismatch: the WeChat main window is no longer the active window, e.g. a dialog took focus).',
+        });
+      }
+      const msg = e instanceof Error ? e.message : String(e);
+      auditResult('error', 'send_uncertain_no_retry');
+      return jsonTextResult(
+        {
+          ok: false,
+          error: 'send_uncertain_no_retry',
+          instance_id: inst.id,
+          detail: msg,
+          ...residualMeta,
+          message: 'Return key dispatch failed or timed out; the message was NOT auto-retried. Inspect a screenshot before retrying manually.',
+        },
+        true,
+      );
+    }
+
+    // Post-send check: the message left the input box only if the editor no longer matches the draft in ANY frame.
+    let postSend: 'verified' | 'editor_unchanged' | 'inconclusive' = 'inconclusive';
+    let postSendDetail: string | undefined;
+    let postSamples = 0;
+    try {
+      if (settleMs > 0) await sleep(settleMs);
+      let everyFrameDiffers = true;
+      for (let attempt = 1; attempt <= maxSamples; attempt++) {
+        if (attempt > 1 && sampleDelayMs > 0) await sleep(sampleDelayMs);
+        const afterFp = await capture(inst);
+        postSamples = attempt;
+        const afterCmp = compareSessionFingerprints(fingerprint, afterFp, {
+          editorMaxDiffPixels: editorMaxDiff ?? 0,
+        });
+        if (afterCmp.reason === 'window_geometry_mismatch' || afterCmp.reason === 'session_fingerprint_mismatch') {
+          everyFrameDiffers = false;
+          postSendDetail = 'chat header or window changed right after Return';
+          break;
+        }
+        if (afterCmp.match) {
+          everyFrameDiffers = false;
+          postSend = 'editor_unchanged';
+          break;
+        }
+      }
+      if (everyFrameDiffers) postSend = 'verified';
+    } catch (e: any) {
+      postSend = 'inconclusive';
+      postSendDetail = `post-send capture failed: ${e instanceof Error ? e.message : String(e)}`;
+    }
+
+    const sendChecks = {
+      samples_taken: samplesTaken,
+      header_check: formatHeaderCheck(cmp.headerCheck),
+      editor_check: formatEditorCheck(cmp.editorCheck),
+      post_send: { result: postSend, samples_taken: postSamples, ...(postSendDetail ? { detail: postSendDetail } : {}) },
+    };
+    if (postSend === 'editor_unchanged') {
+      auditResult('error', 'send_unconfirmed');
+      return jsonTextResult({
+        ok: false,
+        error: 'send_unconfirmed',
+        instance_id: inst.id,
+        return_dispatched: true,
+        text_length: textLength,
+        ...sendChecks,
+        ...residualMeta,
+        message:
+          'Return was pressed once but the input box still shows the draft, so the message was probably NOT sent (e.g. WeChat is set to send with Ctrl+Enter). Not retried; inspect a screenshot.',
+      });
+    }
+
+    auditResult('ok');
+    return jsonTextResult({
+      ok: true,
+      sent: true,
+      send_verified: postSend === 'verified',
+      instance_id: inst.id,
+      text_length: textLength,
+      ...sendChecks,
+    });
+  };
+
   const instructions = state.allowWrite
-    ? 'MCP server for WechatOnCloud (WOC) with controlled write tools enabled. Never assumes stopped instances can be started. Always inspect screenshot/window info before clicking; the chat list reorders whenever a message arrives, so never reuse old coordinates without a fresh screenshot. Before drafting text or images, call woc_session_header, confirm from its image that the intended chat is open, and pass its header_digest to woc_draft_reply or woc_draft_image as expected_header_digest. Always review the drafted images and obtain explicit user approval before calling woc_confirm_send.'
+    ? 'MCP server for WechatOnCloud (WOC) with controlled write tools enabled. Never assumes stopped instances can be started. Always inspect screenshot/window info before clicking; the chat list reorders whenever a message arrives, so never reuse old coordinates without a fresh screenshot. Before drafting text or images, call woc_session_header, confirm from its image that the intended chat is open, and pass its header_digest to woc_draft_reply or woc_draft_image as expected_header_digest. Always review the drafted images and obtain explicit user approval before calling woc_confirm_send.' +
+      (state.allowAutoSend
+        ? ' woc_send_message and woc_send_image are AUTO-SEND: they paste and press Return in one call without a review step, so only use them when the user explicitly asked for unattended sending and the content is already settled.'
+        : '')
     : 'Read-only MCP server for WechatOnCloud (WOC). Never assumes stopped instances can be started; check runtime state first.';
 
   const callTool = async (toolName: string, rawArgs: unknown): Promise<ToolResult> => {
@@ -1095,10 +1420,19 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       toolName === 'woc_draft_reply' ||
       toolName === 'woc_draft_image' ||
       toolName === 'woc_confirm_send' ||
-      toolName === 'woc_discard_draft';
+      toolName === 'woc_discard_draft' ||
+      toolName === 'woc_send_message' ||
+      toolName === 'woc_send_image' ||
+      toolName === 'woc_send_video';
 
     // Strict feature gate: when MCP_ALLOW_WRITE !== '1', write tools (and their read-only companion) behave as unknown tools.
     if ((isWriteTool || toolName === 'woc_session_header') && !state.allowWrite) {
+      log(`[mcp] tool=${toolName} instanceId=- durationMs=${state.now() - t0} ok=false reason=unknown_tool`);
+      return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
+    }
+
+    // Auto-send is a separate switch on top of MCP_ALLOW_WRITE: without it the tool does not exist.
+    if ((toolName === 'woc_send_message' || toolName === 'woc_send_image' || toolName === 'woc_send_video') && !state.allowAutoSend) {
       log(`[mcp] tool=${toolName} instanceId=- durationMs=${state.now() - t0} ok=false reason=unknown_tool`);
       return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
     }
@@ -2100,29 +2434,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         case 'woc_draft_image': {
           const id = requireInstanceId(args);
           logInstanceId = id;
-          const mimeType = args.mime_type;
-          if (typeof mimeType !== 'string' || !(ALLOWED_IMAGE_MIMES as readonly string[]).includes(mimeType)) {
-            throw new Error(`invalid_argument: mime_type must be one of ${ALLOWED_IMAGE_MIMES.join(', ')}`);
-          }
-          const rawB64 = args.image_base64;
-          if (typeof rawB64 !== 'string' || rawB64.trim().length === 0) {
-            throw new Error('invalid_argument: image_base64 must be a non-empty base64 string');
-          }
-          const cleanB64 = rawB64.replace(/\s+/g, '');
-          if (cleanB64.length > Math.ceil((MAX_DRAFT_IMAGE_BYTES * 4) / 3) + 4) {
-            throw new Error(`invalid_argument: image exceeds ${MAX_DRAFT_IMAGE_BYTES} bytes`);
-          }
-          if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64) || cleanB64.length % 4 !== 0) {
-            throw new Error('invalid_argument: image_base64 is not valid base64');
-          }
-          const imageBuf = Buffer.from(cleanB64, 'base64');
-          if (imageBuf.length === 0 || imageBuf.length > MAX_DRAFT_IMAGE_BYTES) {
-            throw new Error(`invalid_argument: decoded image must be 1..${MAX_DRAFT_IMAGE_BYTES} bytes`);
-          }
-          if (!hasValidImageSignature(mimeType, imageBuf)) {
-            throw new Error('invalid_argument: image content does not match mime_type signature');
-          }
-          const imageBytes = imageBuf.length;
+          const { mimeType, imageBuf, imageBytes } = parseDraftImageArgs(args);
           let expectedDigest: string | undefined;
           if (args.expected_header_digest !== undefined) {
             if (typeof args.expected_header_digest !== 'string' || !/^[0-9a-f]{32}$/.test(args.expected_header_digest)) {
@@ -2377,178 +2689,17 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
           if (!deps.captureSessionFingerprint || !deps.sendReturnInInstance) {
             throw new Error('confirm send handlers not configured');
           }
-          const capture = deps.captureSessionFingerprint;
-          const sendReturn = deps.sendReturnInInstance;
 
-          const maxSamples = Math.max(1, deps.confirmMaxSamples ?? DEFAULT_CONFIRM_MAX_SAMPLES);
-          const sampleDelayMs = Math.max(0, deps.confirmSampleDelayMs ?? DEFAULT_CONFIRM_SAMPLE_DELAY_MS);
-          const settleMs = Math.max(0, deps.postSendSettleMs ?? DEFAULT_POST_SEND_SETTLE_MS);
-          const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-          const editorMaxDiff = state.editorMaxDiffPixels;
           const auditConfirm = (result: 'ok' | 'rejected' | 'error', error?: string) =>
             auditWrite({ tool: toolName, instance_id: id, text_length: draft.textLength, result, ...(error ? { error } : {}), duration_ms: state.now() - t0 });
 
-          let returnAttempted = false;
           try {
             // Verification, the single Return key and the post-send check all run under ONE input lock,
             // so no other panel-driven click / scroll / paste can land between "verified" and "sent".
-            return await withLock(inst, async () => {
-              let samplesTaken = 0;
-              let finalCmp: FingerprintComparison | null = null;
-              let bestCmp: FingerprintComparison | null = null;
-
-              for (let attempt = 1; attempt <= maxSamples; attempt++) {
-                if (attempt > 1 && sampleDelayMs > 0) {
-                  await sleep(sampleDelayMs);
-                }
-                const liveFp = await capture(inst);
-                const attemptCmp = compareSessionFingerprints(draft.fingerprint, liveFp, {
-                  editorMaxDiffPixels: editorMaxDiff,
-                });
-                samplesTaken = attempt;
-
-                // Geometry or header mismatch aborts immediately on ANY sample (zero tolerance).
-                if (
-                  attemptCmp.reason === 'window_geometry_mismatch' ||
-                  attemptCmp.reason === 'session_fingerprint_mismatch'
-                ) {
-                  finalCmp = attemptCmp;
-                  break;
-                }
-
-                if (!bestCmp || attemptCmp.editorCheck.diffPixels < bestCmp.editorCheck.diffPixels) {
-                  bestCmp = attemptCmp;
-                }
-
-                // Early exit as soon as header matches (0px) and editor diff is within threshold.
-                if (attemptCmp.match) {
-                  finalCmp = attemptCmp;
-                  break;
-                }
-              }
-
-              const cmp = finalCmp ?? bestCmp!;
-              if (!cmp.match) {
-                const errCode = cmp.reason ?? 'session_fingerprint_mismatch';
-                auditConfirm('rejected', errCode);
-                return jsonTextResult({
-                  ok: false,
-                  error: errCode,
-                  instance_id: id,
-                  detail: cmp.detail,
-                  samples_taken: samplesTaken,
-                  header_check: formatHeaderCheck(cmp.headerCheck),
-                  editor_check: formatEditorCheck(cmp.editorCheck),
-                  ...residualMeta,
-                  message: 'Active chat window, header, or editor changed since draft; send aborted and draft consumed.',
-                });
-              }
-
-              // Sampling takes up to ~1.3s: re-check right before the key press that a human did not arrive meanwhile.
-              const human = humanInControl(inst);
-              if (human) {
-                auditConfirm('rejected', 'human_in_control');
-                return jsonTextResult({ ...human, sent: false, ...residualMeta });
-              }
-
-              // Send ONE Return key — NEVER re-paste and NEVER auto-retry on failure.
-              returnAttempted = true;
-              try {
-                await sendReturn(inst, draft.fingerprint.wechatWindow.id, { focusCheck: state.confirmFocusCheck });
-              } catch (e: any) {
-                if (e instanceof InputCommandError && e.dispatched === 'no') {
-                  auditConfirm('rejected', e.code);
-                  return jsonTextResult({
-                    ok: false,
-                    error: e.code,
-                    instance_id: id,
-                    sent: false,
-                    detail: e.message,
-                    ...residualMeta,
-                    message:
-                      'Return was NOT pressed (for focus_mismatch: the WeChat main window is no longer the active window, e.g. a dialog took focus); draft consumed.',
-                  });
-                }
-                const msg = e instanceof Error ? e.message : String(e);
-                auditConfirm('error', 'send_uncertain_no_retry');
-                return jsonTextResult(
-                  {
-                    ok: false,
-                    error: 'send_uncertain_no_retry',
-                    instance_id: id,
-                    detail: msg,
-                    ...residualMeta,
-                    message: 'Return key dispatch failed or timed out; draft was consumed and will NOT be auto-retried. Inspect a screenshot before retrying manually.',
-                  },
-                  true,
-                );
-              }
-
-              // Post-send check: the message left the input box only if the editor no longer matches the draft in ANY frame.
-              let postSend: 'verified' | 'editor_unchanged' | 'inconclusive' = 'inconclusive';
-              let postSendDetail: string | undefined;
-              let postSamples = 0;
-              try {
-                if (settleMs > 0) await sleep(settleMs);
-                let everyFrameDiffers = true;
-                for (let attempt = 1; attempt <= maxSamples; attempt++) {
-                  if (attempt > 1 && sampleDelayMs > 0) await sleep(sampleDelayMs);
-                  const afterFp = await capture(inst);
-                  postSamples = attempt;
-                  const afterCmp = compareSessionFingerprints(draft.fingerprint, afterFp, {
-                    editorMaxDiffPixels: editorMaxDiff ?? 0,
-                  });
-                  if (afterCmp.reason === 'window_geometry_mismatch' || afterCmp.reason === 'session_fingerprint_mismatch') {
-                    everyFrameDiffers = false;
-                    postSendDetail = 'chat header or window changed right after Return';
-                    break;
-                  }
-                  if (afterCmp.match) {
-                    everyFrameDiffers = false;
-                    postSend = 'editor_unchanged';
-                    break;
-                  }
-                }
-                if (everyFrameDiffers) postSend = 'verified';
-              } catch (e: any) {
-                postSend = 'inconclusive';
-                postSendDetail = `post-send capture failed: ${e instanceof Error ? e.message : String(e)}`;
-              }
-
-              const sendChecks = {
-                samples_taken: samplesTaken,
-                header_check: formatHeaderCheck(cmp.headerCheck),
-                editor_check: formatEditorCheck(cmp.editorCheck),
-                post_send: { result: postSend, samples_taken: postSamples, ...(postSendDetail ? { detail: postSendDetail } : {}) },
-              };
-              if (postSend === 'editor_unchanged') {
-                auditConfirm('error', 'send_unconfirmed');
-                return jsonTextResult({
-                  ok: false,
-                  error: 'send_unconfirmed',
-                  instance_id: id,
-                  return_dispatched: true,
-                  text_length: draft.textLength,
-                  ...sendChecks,
-                  ...residualMeta,
-                  message:
-                    'Return was pressed once but the input box still shows the draft, so the message was probably NOT sent (e.g. WeChat is set to send with Ctrl+Enter). Not retried; inspect a screenshot.',
-                });
-              }
-
-              auditConfirm('ok');
-              return jsonTextResult({
-                ok: true,
-                sent: true,
-                send_verified: postSend === 'verified',
-                instance_id: id,
-                text_length: draft.textLength,
-                ...sendChecks,
-              });
-            });
+            return await withLock(inst, () =>
+              sendPinnedDraftUnderLock(inst, draft.fingerprint, draft.textLength, auditConfirm),
+            );
           } catch (e: any) {
-            // Everything after the key press is handled above, so reaching here means Return was not pressed.
-            if (returnAttempted) throw e;
             if (isInputBusy(e)) {
               auditConfirm('rejected', 'input_busy');
               return jsonTextResult({ ...inputBusyPayload(id), sent: false, ...residualMeta });
@@ -2567,6 +2718,416 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
               },
               true,
             );
+          }
+        }
+
+        case 'woc_send_message': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const text = args.text;
+          if (typeof text !== 'string' || text.length === 0 || text.length > MAX_DRAFT_TEXT_CHARS) {
+            throw new Error(`invalid_argument: text must be a non-empty string (<= ${MAX_DRAFT_TEXT_CHARS} chars)`);
+          }
+          const digest = args.expected_header_digest;
+          if (typeof digest !== 'string' || !/^[0-9a-f]{32}$/.test(digest)) {
+            throw new Error('invalid_argument: expected_header_digest must be the 32-hex header_digest returned by woc_session_header');
+          }
+          const textLength = text.length;
+
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            auditWrite({ tool: toolName, instance_id: id, text_length: textLength, result: 'rejected', error: 'instance_not_found', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupportedAutoSend = unsupportedApp(toolName, inst, t0, true, textLength);
+          if (unsupportedAutoSend) return unsupportedAutoSend;
+
+          const guard = await checkWriteGuards(inst, true);
+          if (!guard.ok) {
+            auditWrite({ tool: toolName, instance_id: id, text_length: textLength, result: 'rejected', error: guard.error, duration_ms: state.now() - t0 });
+            return jsonTextResult(guard.payload);
+          }
+
+          if (!deps.captureSessionFingerprint || !deps.pasteDraftInInstance) {
+            throw new Error('auto send handlers not configured');
+          }
+          const capture = deps.captureSessionFingerprint;
+          const pasteDraft = deps.pasteDraftInInstance;
+          const auditAuto = (result: 'ok' | 'rejected' | 'error', error?: string) =>
+            auditWrite({ tool: toolName, instance_id: id, text_length: textLength, result, ...(error ? { error } : {}), duration_ms: state.now() - t0 });
+          let pasteAttempted = false;
+
+          try {
+            // Pinning, paste, verification and the single Return all run under ONE input lock.
+            return await withLock(inst, async () => {
+              const pre = await capture(inst);
+              if (pre.headerInkPixels < MIN_HEADER_INK_PIXELS) {
+                auditAuto('rejected', 'header_blank');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'header_blank',
+                  instance_id: inst.id,
+                  header_ink_pixels: pre.headerInkPixels,
+                  min_header_ink_pixels: MIN_HEADER_INK_PIXELS,
+                  header_region: pre.headerRegion,
+                  input_may_have_residual_draft: false,
+                  message: 'WeChat chat header appears blank or obscured; nothing was pasted and no message was sent.',
+                });
+              }
+              if (pre.headerDigest !== digest) {
+                auditAuto('rejected', 'session_header_mismatch');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'session_header_mismatch',
+                  instance_id: inst.id,
+                  expected_header_digest: digest,
+                  actual_header_digest: pre.headerDigest,
+                  input_may_have_residual_draft: false,
+                  message: 'The open chat is not the one pinned by expected_header_digest; nothing was pasted and no message was sent.',
+                });
+              }
+
+              // Pasting overwrites the input box, so any pending draft_id for this instance is stale.
+              state.draftStore.invalidateInstance(inst.id);
+              pasteAttempted = true;
+              await pasteDraft(inst, text);
+              const post = await capture(inst);
+              const cmp = compareSessionFingerprints(pre, post, { editorMaxDiffPixels: null });
+              if (!cmp.match) {
+                auditAuto('rejected', 'session_changed_during_send');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'session_changed_during_send',
+                  instance_id: inst.id,
+                  detail: cmp.detail,
+                  ...RESIDUAL_DRAFT_META,
+                  message: 'The chat header or window changed while the message was being pasted; nothing was sent.',
+                });
+              }
+
+              return await sendPinnedDraftUnderLock(inst, post, textLength, auditAuto);
+            });
+          } catch (e: any) {
+            if (isInputBusy(e)) {
+              auditAuto('rejected', 'input_busy');
+              return jsonTextResult({ ...inputBusyPayload(id), sent: false, ...RESIDUAL_DRAFT_META });
+            }
+            if (e instanceof InputCommandError && e.dispatched === 'no') {
+              auditAuto('rejected', e.code);
+              return jsonTextResult({
+                ok: false,
+                error: e.code,
+                instance_id: id,
+                sent: false,
+                dispatched: 'no',
+                detail: e.message,
+                input_may_have_residual_draft: false,
+                message: 'Nothing was typed into the instance; no message was sent.',
+              });
+            }
+            if (pasteAttempted) {
+              const msg = e instanceof Error ? e.message : String(e);
+              auditAuto('error', 'send_failed_after_paste');
+              return jsonTextResult(
+                {
+                  ok: false,
+                  error: 'send_failed_after_paste',
+                  instance_id: id,
+                  detail: msg,
+                  ...RESIDUAL_DRAFT_META,
+                  message: 'The paste may have been (partially) applied and the send could not be completed; no message was confirmed.',
+                },
+                true,
+              );
+            }
+            throw e;
+          }
+        }
+
+        case 'woc_send_image': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const { mimeType, imageBuf, imageBytes } = parseDraftImageArgs(args);
+          const digest = args.expected_header_digest;
+          if (typeof digest !== 'string' || !/^[0-9a-f]{32}$/.test(digest)) {
+            throw new Error('invalid_argument: expected_header_digest must be the 32-hex header_digest returned by woc_session_header');
+          }
+
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            auditWrite({ tool: toolName, instance_id: id, text_length: imageBytes, result: 'rejected', error: 'instance_not_found', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupportedSendImage = unsupportedApp(toolName, inst, t0, true, imageBytes);
+          if (unsupportedSendImage) return unsupportedSendImage;
+
+          const guard = await checkWriteGuards(inst, true);
+          if (!guard.ok) {
+            auditWrite({ tool: toolName, instance_id: id, text_length: imageBytes, result: 'rejected', error: guard.error, duration_ms: state.now() - t0 });
+            return jsonTextResult(guard.payload);
+          }
+
+          if (!deps.captureSessionFingerprint || !deps.pasteDraftImageInInstance) {
+            throw new Error('auto send image handlers not configured');
+          }
+          const capture = deps.captureSessionFingerprint;
+          const pasteImg = deps.pasteDraftImageInInstance;
+          const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+          const auditAuto = (result: 'ok' | 'rejected' | 'error', error?: string) =>
+            auditWrite({ tool: toolName, instance_id: id, text_length: imageBytes, result, ...(error ? { error } : {}), duration_ms: state.now() - t0 });
+          let pasteAttempted = false;
+
+          try {
+            // Pinning, image paste, verification and the single Return all run under ONE input lock.
+            return await withLock(inst, async () => {
+              const pre = await capture(inst);
+              if (pre.headerInkPixels < MIN_HEADER_INK_PIXELS) {
+                auditAuto('rejected', 'header_blank');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'header_blank',
+                  instance_id: inst.id,
+                  header_ink_pixels: pre.headerInkPixels,
+                  min_header_ink_pixels: MIN_HEADER_INK_PIXELS,
+                  header_region: pre.headerRegion,
+                  input_may_have_residual_draft: false,
+                  message: 'WeChat chat header appears blank or obscured; nothing was pasted and no image was sent.',
+                });
+              }
+              if (pre.headerDigest !== digest) {
+                auditAuto('rejected', 'session_header_mismatch');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'session_header_mismatch',
+                  instance_id: inst.id,
+                  expected_header_digest: digest,
+                  actual_header_digest: pre.headerDigest,
+                  input_may_have_residual_draft: false,
+                  message: 'The open chat is not the one pinned by expected_header_digest; nothing was pasted and no image was sent.',
+                });
+              }
+
+              // Pasting overwrites the input box, so any pending draft_id for this instance is stale.
+              state.draftStore.invalidateInstance(inst.id);
+              pasteAttempted = true;
+              await pasteImg(inst, mimeType, imageBuf);
+              if (DRAFT_IMAGE_SETTLE_MS > 0) await sleep(DRAFT_IMAGE_SETTLE_MS);
+              const post = await capture(inst);
+              const cmp = compareSessionFingerprints(pre, post, { editorMaxDiffPixels: null });
+              if (!cmp.match) {
+                auditAuto('rejected', 'session_changed_during_send');
+                return jsonTextResult({
+                  ok: false,
+                  error: 'session_changed_during_send',
+                  instance_id: inst.id,
+                  detail: cmp.detail,
+                  ...RESIDUAL_DRAFT_META,
+                  message: 'The chat header or window changed while the image was being pasted; nothing was sent.',
+                });
+              }
+
+              return await sendPinnedDraftUnderLock(inst, post, imageBytes, auditAuto);
+            });
+          } catch (e: any) {
+            if (isInputBusy(e)) {
+              auditAuto('rejected', 'input_busy');
+              return jsonTextResult({ ...inputBusyPayload(id), sent: false, ...RESIDUAL_DRAFT_META });
+            }
+            if (e instanceof InputCommandError && e.dispatched === 'no') {
+              auditAuto('rejected', e.code);
+              return jsonTextResult({
+                ok: false,
+                error: e.code,
+                instance_id: id,
+                sent: false,
+                dispatched: 'no',
+                detail: e.message,
+                input_may_have_residual_draft: false,
+                message: 'Nothing was pasted into the instance; no image was sent.',
+              });
+            }
+            if (pasteAttempted) {
+              const msg = e instanceof Error ? e.message : String(e);
+              auditAuto('error', 'send_failed_after_paste');
+              return jsonTextResult(
+                {
+                  ok: false,
+                  error: 'send_failed_after_paste',
+                  instance_id: id,
+                  detail: msg,
+                  ...RESIDUAL_DRAFT_META,
+                  message: 'The image paste may have been (partially) applied and the send could not be completed; no image was confirmed.',
+                },
+                true,
+              );
+            }
+            throw e;
+          }
+        }
+
+        case 'woc_send_video': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const filePath = args.path;
+          if (typeof filePath !== 'string' || !filePath.startsWith('/') || filePath.length > 1024 || /[\0\r\n]/.test(filePath)) {
+            throw new Error('invalid_argument: path must be an absolute path inside the instance');
+          }
+          const mechanismArg = args.mechanism === undefined ? 'drag' : args.mechanism;
+          if (mechanismArg !== 'drag' && mechanismArg !== 'dialog' && mechanismArg !== 'clipboard') {
+            throw new Error('invalid_argument: mechanism must be one of drag, dialog, clipboard');
+          }
+          const mechanism = mechanismArg as VideoSendMechanism;
+          const digest = args.expected_header_digest;
+          if (typeof digest !== 'string' || !/^[0-9a-f]{32}$/.test(digest)) {
+            throw new Error('invalid_argument: expected_header_digest must be the 32-hex header_digest returned by woc_session_header');
+          }
+
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'instance_not_found', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupportedVideo = unsupportedApp(toolName, inst, t0, true);
+          if (unsupportedVideo) return unsupportedVideo;
+
+          const guard = await checkWriteGuards(inst, true);
+          if (!guard.ok) {
+            auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: guard.error, duration_ms: state.now() - t0 });
+            return jsonTextResult(guard.payload);
+          }
+
+          const winInfo = await deps.wechatWindowInfo(inst);
+          const win = winInfo.wechatWindow;
+          if (!win) {
+            auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'wechat_window_not_found', duration_ms: state.now() - t0 });
+            return jsonTextResult({ ok: false, error: 'wechat_window_not_found', instance_id: id }, true);
+          }
+
+          const clampCoord = (v: unknown, fallback: number, max: number): number => {
+            if (typeof v !== 'number' || !Number.isFinite(v)) return Math.round(fallback);
+            return Math.min(max - 1, Math.max(0, Math.round(v)));
+          };
+          const sidebar = win.width >= 900 ? 355 : Math.round(win.width * 0.32);
+          const dropX = clampCoord(args.drop_x, win.x + win.width * 0.55, winInfo.displayWidth);
+          const dropY = clampCoord(args.drop_y, win.y + win.height * 0.45, winInfo.displayHeight);
+          const attachX = clampCoord(args.attach_x, win.x + sidebar + 28, winInfo.displayWidth);
+          const attachY = clampCoord(args.attach_y, win.y + win.height - 44, winInfo.displayHeight);
+
+          if (!deps.captureSessionFingerprint) throw new Error('session fingerprint handler not configured');
+          const capture = deps.captureSessionFingerprint;
+          const dispatchVideo = deps.sendVideoInInstance ?? sendVideoInInstance;
+          const fileName = filePath.split('/').pop() || filePath;
+
+          try {
+            // Pin the chat, dispatch the file and restore the pointer under ONE input lock.
+            return await withLock(inst, async () => {
+              const fp = await capture(inst);
+              if (fp.headerInkPixels < MIN_HEADER_INK_PIXELS) {
+                auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'header_blank', duration_ms: state.now() - t0 });
+                return jsonTextResult({
+                  ok: false,
+                  error: 'header_blank',
+                  instance_id: inst.id,
+                  header_ink_pixels: fp.headerInkPixels,
+                  min_header_ink_pixels: MIN_HEADER_INK_PIXELS,
+                  message: 'WeChat chat header appears blank or obscured; nothing was dispatched.',
+                });
+              }
+              if (fp.headerDigest !== digest) {
+                auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'session_header_mismatch', duration_ms: state.now() - t0 });
+                return jsonTextResult({
+                  ok: false,
+                  error: 'session_header_mismatch',
+                  instance_id: inst.id,
+                  expected_header_digest: digest,
+                  actual_header_digest: fp.headerDigest,
+                  message: 'The open chat is not the one pinned by expected_header_digest; nothing was dispatched.',
+                });
+              }
+
+              const human = humanInControl(inst);
+              if (human) {
+                auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'human_in_control', duration_ms: state.now() - t0 });
+                return jsonTextResult({ ...human, dispatched: false });
+              }
+
+              state.draftStore.invalidateInstance(inst.id);
+              const result = await dispatchVideo(inst, {
+                path: filePath,
+                mechanism,
+                display: winInfo.display,
+                winId: win.id,
+                dropX,
+                dropY,
+                attachX,
+                attachY,
+                maxBytes: MAX_VIDEO_SEND_BYTES,
+                allowedRoots: state.videoPathRoots,
+              });
+              const shot = await deps.captureInstanceScreenshot(inst, { maxWidth: 1280 });
+              auditWrite({
+                tool: toolName,
+                instance_id: id,
+                text_length: result.sizeBytes,
+                result: 'ok',
+                duration_ms: state.now() - t0,
+              });
+              return {
+                content: [
+                  { type: 'image' as const, data: shot.png.toString('base64'), mimeType: 'image/png' },
+                  {
+                    type: 'text' as const,
+                    text: JSON.stringify({
+                      ok: true,
+                      dispatched: true,
+                      send_verified: false,
+                      instance_id: inst.id,
+                      mechanism: result.mechanism,
+                      stage: result.stage,
+                      file_name: fileName,
+                      size_bytes: result.sizeBytes,
+                      drop_x: dropX,
+                      drop_y: dropY,
+                      display_width: shot.displayWidth,
+                      display_height: shot.displayHeight,
+                      message:
+                        'Input was dispatched. WeChat acceptance/upload is NOT verified: inspect the attached screenshot before assuming the video message exists.',
+                    }),
+                  },
+                ],
+              };
+            });
+          } catch (e: any) {
+            if (e instanceof VideoSendError) {
+              auditWrite({
+                tool: toolName,
+                instance_id: id,
+                result: e.dispatched === 'unknown' ? 'error' : 'rejected',
+                error: e.code,
+                duration_ms: state.now() - t0,
+              });
+              return jsonTextResult(
+                {
+                  ok: false,
+                  error: e.code,
+                  instance_id: id,
+                  mechanism,
+                  dispatched: e.dispatched,
+                  detail: e.message,
+                  send_verified: false,
+                  message:
+                    e.dispatched === 'unknown'
+                      ? 'The dispatch may have been partially applied; inspect a screenshot before retrying (never auto-retry).'
+                      : 'Nothing was dispatched to the instance.',
+                },
+                e.dispatched === 'unknown',
+              );
+            }
+            if (isInputBusy(e)) {
+              auditWrite({ tool: toolName, instance_id: id, result: 'rejected', error: 'input_busy', duration_ms: state.now() - t0 });
+              return jsonTextResult({ ...inputBusyPayload(id), dispatched: false });
+            }
+            throw e;
           }
         }
 
@@ -2635,14 +3196,18 @@ export function parseEditorMaxDiffEnv(raw: string | undefined): number | undefin
   return n <= MAX_EDITOR_MAX_DIFF_PIXELS ? n : 'invalid';
 }
 
-export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boolean; allowWrite: boolean } {
+export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boolean; allowWrite: boolean; allowAutoSend: boolean } {
   const token = (deps.authToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
   const allowWrite = deps.allowWrite !== undefined ? deps.allowWrite === true : process.env.MCP_ALLOW_WRITE === '1';
+  // Auto-send is a second switch: it can never be on while write tools are off.
+  const allowAutoSend =
+    allowWrite &&
+    (deps.allowAutoSend !== undefined ? deps.allowAutoSend === true : process.env.MCP_ALLOW_AUTO_SEND === '1');
   const log = deps.log ?? ((line: string) => console.log(line));
 
   if (!token) {
     log('[mcp] disabled (MCP_AUTH_TOKEN not set)');
-    return { enabled: false, allowWrite: false };
+    return { enabled: false, allowWrite: false, allowAutoSend: false };
   }
 
   const now = deps.now ?? (() => Date.now());
@@ -2658,8 +3223,14 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
         : DEFAULT_EDITOR_MAX_DIFF_PIXELS;
   const confirmFocusCheck =
     deps.confirmFocusCheck !== undefined ? deps.confirmFocusCheck : process.env.MCP_CONFIRM_FOCUS_CHECK !== '0';
+  const videoPathRoots = (process.env.MCP_VIDEO_PATH_ROOTS ?? '/config/Desktop:/config/.woc-mcp')
+    .split(':')
+    .map((r) => r.trim())
+    .filter((r) => r.startsWith('/') && !r.split('/').includes('..'));
   const state: McpRuntimeState = {
     allowWrite,
+    allowAutoSend,
+    videoPathRoots: videoPathRoots.length > 0 ? videoPathRoots : ['/config/Desktop', '/config/.woc-mcp'],
     editorMaxDiffPixels,
     confirmFocusCheck,
     draftStore: new DraftStore({ ttlMs: deps.draftTtlMs, now }),
@@ -2751,9 +3322,9 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
   });
 
   log(
-    `[mcp] Streamable HTTP endpoint enabled at POST /mcp (allowWrite=${allowWrite}` +
+    `[mcp] Streamable HTTP endpoint enabled at POST /mcp (allowWrite=${allowWrite}, allowAutoSend=${allowAutoSend}` +
       (allowWrite ? `, editorMaxDiffPixels=${editorMaxDiffPixels}, confirmFocusCheck=${confirmFocusCheck}` : '') +
       ')',
   );
-  return { enabled: true, allowWrite };
+  return { enabled: true, allowWrite, allowAutoSend };
 }
