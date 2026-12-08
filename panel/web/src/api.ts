@@ -296,6 +296,31 @@ function pasteError(message: string, extra: Partial<PasteError>): PasteError {
   return Object.assign(new Error(message), extra);
 }
 
+export interface MsgdbDbStatus {
+  account: string;
+  db: string;
+  size: number;
+  wal_size: number;
+  cached: boolean;
+  pages?: number | null;
+  decrypted_at?: number | null;
+}
+
+export interface MsgdbStatus {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  root?: string;
+  passphrase?: boolean;
+  accounts?: string[];
+  dbs?: MsgdbDbStatus[];
+  cache_bytes?: number;
+  lock?: boolean;
+  synced?: string[];
+  skipped?: string[];
+  errors?: { db: string; error: string; message?: string }[];
+}
+
 export const api = {
   me: () => req<{ user: PanelUser }>('/api/auth/me'),
   login: (username: string, password: string) =>
@@ -397,6 +422,17 @@ export const api = {
   upgradeAllInstances: () =>
     req<{ ok: boolean; started: boolean }>('/api/admin/instances/upgrade-all', { method: 'POST' }),
   instanceLogsUrl: (id: string) => `/api/admin/instances/${id}/logs`,
+
+  // 读侧（聊天记录读取）：口令 / 状态 / 同步 / 清除。仅管理员。
+  msgdbStatus: (id: string) => req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/status`),
+  msgdbSetPassphrase: (id: string, passphrase: string) =>
+    req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/passphrase`, {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    }),
+  msgdbSync: (id: string) => req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/sync`, { method: 'POST' }),
+  msgdbForget: (id: string) => req<{ ok: boolean }>(`/api/admin/instances/${id}/msgdb/forget`, { method: 'POST' }),
+
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
   diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,
   panelLogUrl: (range: string) => `/api/admin/panel-log?range=${encodeURIComponent(range)}`,

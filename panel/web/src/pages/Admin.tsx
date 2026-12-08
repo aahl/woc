@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
-import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo } from '../api';
+import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
@@ -286,6 +286,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   const [securityInst, setSecurityInst] = useState<InstanceWithStatus | null>(null); // 安全（内存阈值）弹窗
   const [volumeInst, setVolumeInst] = useState<InstanceWithStatus | null>(null); // 数据卷管理弹窗
   const [iconInst, setIconInst] = useState<InstanceWithStatus | null>(null); // 图标编辑弹窗
+  const [msgdbInst, setMsgdbInst] = useState<InstanceWithStatus | null>(null); // 聊天记录读取弹窗
   const [acting, setActing] = useState<Record<string, string>>({}); // 实例 id → 进行中的动作文案（启动中/升级中…）
   // 管理页信息架构：实例 / 用户 / 系统 三个 Tab（此前 7 个区块一条长滚动，找东西全靠翻）。
   // 记住上次停留的 Tab（sessionStorage），升级轮询等跨 Tab 状态不受影响——Tab 只控制渲染。
@@ -649,6 +650,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
                     onSecurity={() => setSecurityInst(inst)}
                     onVolume={() => setVolumeInst(inst)}
                     onIcon={() => setIconInst(inst)}
+                    onMsgdb={() => setMsgdbInst(inst)}
                   />
                 ))}
               </ul>
@@ -916,6 +918,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
       {volumeInst && (
         <VolumeManager inst={volumeInst} onClose={() => setVolumeInst(null)} onChanged={load} />
       )}
+      {msgdbInst && <MsgdbPanel inst={msgdbInst} onClose={() => setMsgdbInst(null)} />}
       {iconInst && (
         <InstanceIconEditor
           inst={iconInst}
@@ -926,6 +929,143 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
           }}
         />
       )}
+    </div>
+  );
+}
+
+// 读侧管理：口令只在这里输入，不走 MCP 工具（会进模型上下文与客户端日志）。
+function MsgdbPanel({ inst, onClose }: { inst: InstanceWithStatus; onClose: () => void }) {
+  const [status, setStatus] = useState<MsgdbStatus | null>(null);
+  const [hex, setHex] = useState('');
+  const [busy, setBusy] = useState<'' | 'load' | 'key' | 'sync' | 'forget'>('load');
+  const [err, setErr] = useState('');
+  const [note, setNote] = useState('');
+
+  const load = async () => {
+    setBusy('load');
+    setErr('');
+    try {
+      setStatus(await api.msgdbStatus(inst.id));
+    } catch (e: any) {
+      setErr(e.message || '读取状态失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const saveKey = async () => {
+    setBusy('key');
+    setErr('');
+    setNote('');
+    try {
+      const next = await api.msgdbSetPassphrase(inst.id, hex.trim());
+      setStatus(next);
+      setHex('');
+      setNote('口令已校验并保存');
+    } catch (e: any) {
+      setErr(e.message || '口令校验失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const sync = async () => {
+    setBusy('sync');
+    setErr('');
+    setNote('');
+    try {
+      const next = await api.msgdbSync(inst.id);
+      setStatus(next);
+      const n = next.synced?.length ?? 0;
+      setNote(n ? `已同步 ${n} 个库` : '没有变化，全部跳过');
+    } catch (e: any) {
+      setErr(e.message || '同步失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const forget = async () => {
+    if (!window.confirm('删除口令、明文缓存与状态？删除后要重新授权才能读。')) return;
+    setBusy('forget');
+    setErr('');
+    setNote('');
+    try {
+      await api.msgdbForget(inst.id);
+      await load();
+      setNote('已清除');
+    } catch (e: any) {
+      setErr(e.message || '清除失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="card modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <h2>聊天记录读取</h2>
+        <div className="muted small">
+          只读本地库，不解锁、不发送。口令与明文缓存在实例卷 <code>/config/.woc-msgdb</code>，卷备份会一并带走；仅限本人账号。
+        </div>
+
+        {status && (
+          <div style={{ marginTop: 10 }}>
+            <div>
+              口令：
+              {status.passphrase ? <span className="tag tag-on">已配置</span> : <span className="tag tag-warn">未配置</span>}
+              <span className="muted small" style={{ marginLeft: 8 }}>
+                账号 {status.accounts?.join('、') || '—'}；缓存 {fmtBytes(status.cache_bytes ?? 0)}
+              </span>
+            </div>
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {(status.dbs ?? []).map((d) => (
+                <li key={`${d.account}/${d.db}`} className="small">
+                  {d.db} — {d.cached ? `已缓存 ${d.pages ?? '?'} 页` : '未缓存'}
+                  {d.wal_size ? `（WAL ${fmtBytes(d.wal_size)}）` : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <input
+            className="input"
+            style={{ flex: 1 }}
+            placeholder="粘贴 64 位 hex 口令"
+            value={hex}
+            onChange={(e) => setHex(e.target.value)}
+            spellCheck={false}
+          />
+          <button className="btn" onClick={saveKey} disabled={busy !== '' || hex.trim().length !== 64}>
+            保存并校验
+          </button>
+        </div>
+        <div className="muted small" style={{ marginTop: 6 }}>
+          口令来自一次登录授权（capture 自动化还在 P3），保存前会用真实库首页 HMAC 校验。
+        </div>
+
+        {err && <div className="error">{err}</div>}
+        {note && <div className="muted small" style={{ color: 'var(--ok, #2e7d32)' }}>{note}</div>}
+
+        <div className="modal-actions">
+          <button className="btn" onClick={forget} disabled={busy !== ''}>
+            清除口令与缓存
+          </button>
+          <button className="btn btn-primary" onClick={sync} disabled={busy !== '' || !status?.passphrase}>
+            {busy === 'sync' ? '同步中…' : '同步'}
+          </button>
+          <button className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1307,6 +1447,7 @@ function InstanceAdminCard({
   onSecurity,
   onVolume,
   onIcon,
+  onMsgdb,
 }: {
   inst: InstanceWithStatus;
   no: number;
@@ -1325,6 +1466,7 @@ function InstanceAdminCard({
   onSecurity: () => void;
   onVolume: () => void;
   onIcon: () => void;
+  onMsgdb: () => void;
 }) {
   const wx = inst.wechat;
   const busy = BUSY_PHASES.includes(wx.phase);
@@ -1376,6 +1518,7 @@ function InstanceAdminCard({
     { label: '图标', title: '内置图标 / 上传图片裁剪', onClick: onIcon },
     { label: '内存安全阈值', title: '内存阈值自愈', onClick: onSecurity },
     { label: '数据卷', title: '备份/恢复、上传 PC 微信数据、文件管理', onClick: onVolume },
+    { label: '聊天记录读取', title: '只读：口令 / 状态 / 同步 / 清除', onClick: onMsgdb },
     { sep: true },
     { label: '删除实例', danger: true, onClick: onDelete },
   ];
