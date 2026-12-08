@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from msgdb import crypto, store, sync as sync_mod
+from msgdb import crypto, query, store, sync as sync_mod
 
 
 def _emit(payload: dict, code: int = 0) -> int:
@@ -52,6 +52,36 @@ def main(argv: list[str] | None = None) -> int:
     kp.add_argument("action", choices=["verify"])
     kp.add_argument("--raw", help="原始 32 字节口令文件；校验通过后写入缓存目录")
 
+    cp = sub.add_parser("chats", help="会话列表")
+    cp.add_argument("--account")
+    cp.add_argument("--limit", type=int, default=50)
+    cp.add_argument("--before-sort-ts", type=int)
+    cp.add_argument("--unread-only", action="store_true")
+    cp.add_argument("--include-hidden", action="store_true")
+
+    mp = sub.add_parser("messages", help="消息分页")
+    mp.add_argument("chat")
+    mp.add_argument("--account")
+    mp.add_argument("--limit", type=int, default=50)
+    mp.add_argument("--before-local-id", type=int)
+    mp.add_argument("--after-local-id", type=int)
+
+    sq = sub.add_parser("search", help="关键词搜索")
+    sq.add_argument("query")
+    sq.add_argument("--account")
+    sq.add_argument("--chat")
+    sq.add_argument("--since", type=int)
+    sq.add_argument("--limit", type=int, default=20)
+
+    ct = sub.add_parser("contacts", help="联系人搜索")
+    ct.add_argument("query")
+    ct.add_argument("--account")
+    ct.add_argument("--limit", type=int, default=20)
+
+    gm = sub.add_parser("members", help="群成员（降级：从消息反推）")
+    gm.add_argument("chat")
+    gm.add_argument("--account")
+
     args = ap.parse_args(argv)
     root = Path(args.root) if args.root else store.root_dir()
     files = Path(args.files) if args.files else store.files_root()
@@ -88,9 +118,39 @@ def main(argv: list[str] | None = None) -> int:
             check = _verify_passphrase(files, passphrase)
             return _emit({"ok": check["passed"] > 0, **check}, 0 if check["passed"] else 1)
 
-        return _emit({"ok": False, "error": "unknown_command"}, 2)
+        reader = query.Reader(root, getattr(args, "account", None))
+        try:
+            if args.cmd == "chats":
+                payload = reader.list_chats(
+                    limit=args.limit,
+                    before_sort_ts=args.before_sort_ts,
+                    unread_only=args.unread_only,
+                    include_hidden=args.include_hidden,
+                )
+            elif args.cmd == "messages":
+                payload = reader.get_messages(
+                    args.chat,
+                    limit=args.limit,
+                    before_local_id=args.before_local_id,
+                    after_local_id=args.after_local_id,
+                )
+            elif args.cmd == "search":
+                payload = reader.search(args.query, chat=args.chat, since=args.since, limit=args.limit)
+            elif args.cmd == "contacts":
+                payload = reader.list_contacts(args.query, limit=args.limit)
+            elif args.cmd == "members":
+                payload = reader.get_members(args.chat)
+            else:
+                return _emit({"ok": False, "error": "unknown_command"}, 2)
+        finally:
+            reader.close()
+        return _emit({"ok": True, **payload})
     except store.StoreError as exc:
         return _emit({"ok": False, "error": exc.code, "message": exc.message}, 1)
+    except query.QueryError as exc:
+        return _emit({"ok": False, "error": exc.code, "message": exc.message}, 1)
+    except PermissionError as exc:
+        return _emit({"ok": False, "error": "permission_denied", "message": str(exc)}, 1)
     except FileNotFoundError as exc:
         return _emit({"ok": False, "error": "not_found", "message": str(exc)}, 1)
 
