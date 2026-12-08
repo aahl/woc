@@ -145,3 +145,7 @@ dist
 
 # Impeccable 本地评审截图（不入库）
 .impeccable/review/
+
+# Python
+__pycache__/
+*.pyc
