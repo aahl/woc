@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     ct.add_argument("--account")
     ct.add_argument("--limit", type=int, default=20)
 
-    gm = sub.add_parser("members", help="群成员（降级：从消息反推）")
+    gm = sub.add_parser("members", help="群成员（ext_buffer 解析，失败降级为消息反推）")
     gm.add_argument("chat")
     gm.add_argument("--account")
 

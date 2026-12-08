@@ -118,6 +118,10 @@ def collect(
                 (since, PER_CHAT_LIMIT),
             ).fetchall()
 
+            is_group = "@chatroom" in chat
+            # 群昵称优先（和界面一致），contact 备注/昵称回落
+            room = reader.room_nicknames(chat) if is_group else {}
+
             cursor = since
             for local_id, ts, sender_id, local_type, content, source in rows:
                 cursor = max(cursor, local_id)
@@ -127,7 +131,6 @@ def collect(
                     "SELECT user_name FROM Name2Id WHERE rowid=?", (sender_id,)
                 ).fetchone()
                 sender = sender_row[0] if sender_row else str(sender_id)
-                is_group = "@chatroom" in chat
                 _, body = query._strip_group_prefix(text, is_group)
                 ated = _at_users(source)
                 if is_group:
@@ -144,7 +147,7 @@ def collect(
                         "local_id": local_id,
                         "ts": ts,
                         "sender": sender,
-                        "sender_name": _name(contact_con, sender),
+                        "sender_name": room.get(sender) or _name(contact_con, sender),
                         "type": query.TYPE_LABELS.get(base_type, f"type_{base_type}"),
                         "preview": " ".join(body.split())[:PREVIEW_LIMIT] if base_type == 1 else "",
                         "mention_self": mention,

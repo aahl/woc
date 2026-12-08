@@ -593,7 +593,7 @@ export const MCP_DB_TOOLS: Tool[] = [
   {
     name: 'woc_get_chat_members',
     description:
-      'List participants of a group chat. The member blob is not parsed yet, so this is derived from message senders (source=messages, degraded=true): members who never spoke are missing. Treat the result as a subset.',
+      'List participants of a group chat, parsed from the room protobuf blob (source=room_data, full member list including lurkers, names are in-group nicknames). If the blob cannot be parsed the result falls back to message senders (source=messages, degraded=true) and covers only members who spoke.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -34,6 +34,23 @@ def zstd(data: bytes) -> bytes:
     return out.raw[:got]
 
 
+def _member_bytes(username: str, name: str, flag: int = 0, alias: str | None = None) -> bytes:
+    """手编一条成员记录的 protobuf：1=username 2=群昵称 3=flag 4=alias。"""
+
+    def s(field: int, text: str) -> bytes:
+        b = text.encode()
+        return bytes([field << 3 | 2, len(b)]) + b
+
+    out = s(1, username) + s(2, name) + bytes([3 << 3, flag])
+    if alias:
+        out += s(4, alias)
+    return bytes([1 << 3 | 2, len(out)]) + out
+
+
+def ext_buffer(*members: tuple) -> bytes:
+    return b"".join(_member_bytes(*m) for m in members)
+
+
 def build(root: Path) -> None:
     base = root / "plain" / "wxid_test"
     (base / "session").mkdir(parents=True)
@@ -65,6 +82,19 @@ def build(root: Path) -> None:
             ("wxid_c", "", "", "小C", 3),
             (GROUP, "", "", "测试群", 2),
         ],
+    )
+    con.execute("CREATE TABLE chat_room(username TEXT, owner TEXT, ext_buffer BLOB)")
+    con.execute(
+        "INSERT INTO chat_room VALUES(?,?,?)",
+        (
+            GROUP,
+            "wxid_b",
+            ext_buffer(
+                ("wxid_b", "小B群里的名字"),
+                ("wxid_c", "小C群名", 0, "wxhao_c"),
+                ("wxid_lurk", "潜水党"),  # 从没发过言，消息反推抓不到
+            ),
+        ),
     )
     con.commit()
     con.close()
@@ -113,13 +143,13 @@ def main() -> int:
     assert direct["messages"][1]["sender"] == "wxid_a" and direct["messages"][1]["sender_name"] == "阿A"
     print("2. 直聊消息与 49 类解析 ✓")
 
-    # 3) 群消息：前缀剥离、发送者、zstd
+    # 3) 群消息：前缀剥离、发送者（群昵称优先）、zstd
     group = reader.get_messages(GROUP, limit=10)
     texts = {m["local_id"]: m for m in group["messages"]}
     assert texts[1]["sender"] == "wxid_b" and texts[1]["text"] == "群消息"
-    assert texts[1]["sender_name"] == "小B"
+    assert texts[1]["sender_name"] == "小B群里的名字", "群昵称没有覆盖 contact 昵称"
     assert texts[2]["text"] == "压缩正文", "zstd 没有解开"
-    print("3. 群消息前缀、发送者与 zstd ✓")
+    print("3. 群消息前缀、群昵称与 zstd ✓")
 
     # 4) 分页游标
     page = reader.get_messages(GROUP, limit=1)
@@ -140,11 +170,20 @@ def main() -> int:
     assert {c["username"] for c in contacts["contacts"]} >= {"wxid_b", "wxid_c"}
     print("6. 联系人搜索 ✓")
 
-    # 7) 群成员（降级：从消息反推）
+    # 7) 群成员：ext_buffer（room_data，全量含潜水成员）
     members = reader.get_members(GROUP)
-    assert {m["username"] for m in members["members"]} == {"wxid_b", "wxid_c"}
-    assert members["degraded"] is True
-    print("7. 群成员降级列表 ✓")
+    assert members["source"] == "room_data" and members["degraded"] is False
+    by_user = {m["username"]: m for m in members["members"]}
+    assert {"wxid_b", "wxid_c", "wxid_lurk"} <= set(by_user), "潜水成员缺失"
+    assert by_user["wxid_b"]["name"] == "小B群里的名字"
+    assert by_user["wxid_c"]["alias"] == "wxhao_c"
+    assert by_user["wxid_lurk"]["name"] == "潜水党"
+    print("7. 群成员 ext_buffer 全量列表 ✓")
+
+    # 7b) 降级：私聊没有 chat_room 行，回落到消息反推
+    direct_members = reader.get_members(DIRECT)
+    assert direct_members["source"] == "messages" and direct_members["degraded"] is True
+    print("7b. 群成员降级路径 ✓")
 
     reader.close()
     print("全部通过")

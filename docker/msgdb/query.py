@@ -12,7 +12,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from msgdb import store
+from msgdb import roomdata, store
 
 TEXT_LIMIT = 2000
 TYPE_LABELS = {
@@ -150,6 +150,7 @@ class Reader:
         self.account = account
         self.base = plain / account
         self._conns: dict[Path, sqlite3.Connection] = {}
+        self._roomnicks: dict[str, dict[str, str]] = {}  # chat -> {wxid: 群昵称}
 
     def _conn(self, path: Path) -> sqlite3.Connection:
         if path not in self._conns:
@@ -279,6 +280,9 @@ class Reader:
             if not item["sender"]:
                 item["sender"] = sender_map.get(row["real_sender_id"])
         names = self._names(sorted({i["sender"] for i in items if i["sender"]}))
+        if is_group:
+            # 群昵称优先：和界面显示一致；contact 备注/昵称只作回落
+            names = {**names, **self.room_nicknames(chat)}
         for item in items:
             item["sender_name"] = names.get(item["sender"], item["sender"]) if item["sender"] else None
 
@@ -388,7 +392,57 @@ class Reader:
             ]
         }
 
+    def room_nicknames(self, chat: str) -> dict[str, str]:
+        """群昵称映射 {wxid: 群昵称}，来自 chat_room.ext_buffer；失败返回空表。"""
+        if chat in self._roomnicks:
+            return self._roomnicks[chat]
+        mapping: dict[str, str] = {}
+        path = self.base / "contact" / "contact.db"
+        if path.exists() and "@chatroom" in chat:
+            try:
+                con = self._conn(path)
+                row = con.execute(
+                    "SELECT ext_buffer FROM chat_room WHERE username=?", (chat,)
+                ).fetchone()
+                blob = row[0] if row else None
+                if blob:
+                    for member in roomdata.decode_ext_buffer(blob):
+                        if member.get("name"):
+                            mapping[member["username"]] = member["name"]
+            except (roomdata.RoomDataError, sqlite3.DatabaseError):
+                mapping = {}
+        self._roomnicks[chat] = mapping
+        return mapping
+
     def get_members(self, chat: str) -> dict:
+        # 首选：chat_room.ext_buffer（protobuf，全量成员，含潜水的）
+        path = self.base / "contact" / "contact.db"
+        if path.exists() and "@chatroom" in chat:
+            try:
+                con = self._conn(path)
+                row = con.execute(
+                    "SELECT ext_buffer FROM chat_room WHERE username=?", (chat,)
+                ).fetchone()
+                blob = row[0] if row else None
+                if blob:
+                    members = []
+                    for m in roomdata.decode_ext_buffer(blob):
+                        entry = {"username": m["username"], "name": m.get("name") or ""}
+                        if m.get("alias"):
+                            entry["alias"] = m["alias"]
+                        if not entry["name"] or entry["name"] == m["username"]:
+                            entry["name"] = self._display(m["username"])
+                        members.append(entry)
+                    return {
+                        "chat": chat,
+                        "members": members,
+                        "source": "room_data",
+                        "degraded": False,
+                    }
+            except (roomdata.RoomDataError, sqlite3.DatabaseError):
+                pass  # 落到消息反推
+
+        # 降级：从该会话消息的 real_sender_id 反推（只能覆盖发过言的成员）
         con, table = self._msg_db(chat)
         rows = con.execute(
             f"SELECT DISTINCT real_sender_id FROM {table} WHERE real_sender_id>0"
