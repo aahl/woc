@@ -2148,6 +2148,8 @@ registerEventStream(app, {
 
 // ---------- MCP 端点（POST /mcp）：没设 MCP_AUTH_TOKEN 时不注册；写工具另需 MCP_ALLOW_WRITE=1（见 mcp.ts） ----------
 registerMcp(app, {
+  authToken: MCP_TOKEN || undefined,
+  mcpToken: MCP_TOKEN || undefined,
   allowedHosts: ALLOWED_HOSTS,
   panelVersion: CURRENT_VERSION,
   dockerHealthy,

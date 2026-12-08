@@ -23,20 +23,21 @@ ARG CHROMIUM_VERSION=154.0.8037.57-1~deb12u1
 # 的源（deb-src 源码索引、backports、docker、nodesource），内存峰值在模拟环境里爆掉。
 # 对策：构建期把 apt 源精简到只剩「debian main/updates/security（仅二进制）+ chromium 锚定快照」，
 # 装完再原样恢复；合并为单次 update+install；Languages=none 跳翻译、Retries 抗抖动。三管齐下从根上消除 OOM。
+ARG DEBIAN_MIRROR=http://deb.debian.org
 RUN set -eux; \
     mkdir -p /woc-apt-bak; \
     cp -a /etc/apt/sources.list /woc-apt-bak/; \
     mv /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list /woc-apt-bak/ 2>/dev/null || true; \
     { \
-      echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware"; \
-      echo "deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware"; \
+      echo "deb ${DEBIAN_MIRROR}/debian bookworm main contrib non-free non-free-firmware"; \
+      echo "deb ${DEBIAN_MIRROR}/debian bookworm-updates main contrib non-free non-free-firmware"; \
       echo "deb http://security.debian.org/debian-security/ bookworm-security main contrib non-free non-free-firmware"; \
     } > /etc/apt/sources.list; \
     echo "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/${CHROMIUM_SNAPSHOT}/ bookworm-security main" \
       > /etc/apt/sources.list.d/woc-chromium-pin.list; \
     printf 'Package: chromium*\nPin: version %s\nPin-Priority: 1001\n' "${CHROMIUM_VERSION}" \
       > /etc/apt/preferences.d/woc-chromium-pin; \
-    apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; \
+    apt-get -o Acquire::Languages=none -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update; \
     apt-get install -y --no-install-recommends \
         curl ca-certificates locales dpkg \
         fonts-wqy-zenhei fonts-wqy-microhei fonts-noto-cjk fonts-noto-color-emoji \
@@ -90,7 +91,7 @@ RUN set -eux; \
     rm -f /usr/local/bin/Xvnc /usr/local/bin/vncserver /usr/local/bin/vncconfig /usr/local/bin/vncpasswd \
           /usr/local/bin/kasmvncpasswd /usr/local/bin/kasmxproxy; \
     mv /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list /tmp/ 2>/dev/null || true; \
-    apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; \
+    apt-get -o Acquire::Languages=none -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update; \
     apt-get install -y --no-install-recommends "$deb"; \
     mv /tmp/docker.list /tmp/nodesource.list /etc/apt/sources.list.d/ 2>/dev/null || true; \
     rm -f "$deb"; \

@@ -15,7 +15,9 @@ ENV NODE_ENV=production
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev
 # capture 的 helper 用面板镜像启动（实例镜像不带 gdb、不加 SYS_PTRACE）。gdb 只在授权时用一次。
-RUN apt-get update \
+ARG DEBIAN_MIRROR=http://deb.debian.org
+RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list* 2>/dev/null || true; \
+    apt-get -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update \
  && apt-get install -y --no-install-recommends gdb \
  && rm -rf /var/lib/apt/lists/*
 COPY server/ ./
