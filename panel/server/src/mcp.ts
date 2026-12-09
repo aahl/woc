@@ -23,7 +23,6 @@ import {
   MAX_VIDEO_FRAMES,
   MAX_VIDEO_LIST_LIMIT,
   MAX_VIDEO_MAX_WIDTH,
-  MIN_HEADER_INK_PIXELS,
   MIN_VIDEO_MAX_WIDTH,
   VideoInspectError,
   type ClickOptions,
@@ -1314,15 +1313,6 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         const capture = () => handlers.capture(inst);
         desktopTouched = true;
         await prepareDesktop(inst, human, handlers.ocr);
-        const cleanEditor = async (before: SessionFingerprint): Promise<SessionFingerprint | null> => {
-          if (editorEmpty(before)) return before;
-          if (human() || !editorFocusable(before)) return null;
-          await clearInput(inst, before.wechatWindow);
-          const after = await capture();
-          return sameChat(before, after) && editorEmpty(after) ? after : null;
-        };
-        const current = await capture();
-        if (current.headerInkPixels >= MIN_HEADER_INK_PIXELS && !await cleanEditor(current)) return blocked('editor_cleanup_unconfirmed');
         if (human()) return blocked('human_in_control');
 
         // A title digest cannot establish identity or prove nobody changed chats between jobs.
@@ -1334,11 +1324,19 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         }
         const target = await capture();
         if (!sameChat(opened.fingerprint, target)) return blocked('session_changed');
-        const clean = await cleanEditor(target);
-        if (!clean) return blocked('editor_cleanup_unconfirmed');
         if (human()) return blocked('human_in_control');
         if (operation.kind === 'open') return { state: 'opened', header_digest: opened.fingerprint.headerDigest };
-        if (!editorFocusable(clean)) return blocked('editor_layout_unverified');
+        if (!editorFocusable(target)) return blocked('editor_layout_unverified');
+
+        let clean = target;
+        if (operation.kind === 'video') {
+          if (!editorEmpty(target)) return blocked('existing_draft');
+        } else {
+          await clearInput(inst, target.wechatWindow);
+          clean = await capture();
+          if (!sameChat(target, clean) || !editorEmpty(clean)) return blocked('editor_cleanup_unconfirmed');
+          if (human()) return blocked('human_in_control');
+        }
 
         if (operation.kind === 'text') await pasteText(inst, operation.text, clean.wechatWindow, human);
         else if (operation.kind === 'image') {

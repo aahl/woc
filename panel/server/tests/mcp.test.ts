@@ -988,7 +988,7 @@ function queueDeps(openChatDeps: OpenChatDeps): Partial<McpDeps> {
 }
 
 test('open chat through MCP returns a digest only for a unique match and verified title', async () => {
-  const fp = makeTestFingerprint({ editorGray: emptyEditorGray() });
+  const fp = makeTestFingerprint(); // Opening must leave a nonempty composer alone.
   const row = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
   let mode: 'one' | 'many' | 'zero' | 'wrong-title' | 'human' = 'one';
   let clicks = 0;
@@ -996,6 +996,7 @@ test('open chat through MCP returns a digest only for a unique match and verifie
   const srv = await buildMockMcpServer({
     ...queueDeps(testChat(async () => fp)),
     withInputLock: async (_inst, work) => work(), activeVncViewerCount: () => viewers,
+    clearInputInInstance: async () => assert.fail('opening a chat must not clear its draft'),
     getControlLock: () => ({ active: false, holder: null, ageMs: null }),
     openChatDeps: {
       lookup: async () => ({ ok: true, name: '项目组 3群', kind: 'group', member_count: 430 }),
@@ -1235,7 +1236,7 @@ test('queued send keeps open, cleanup, paste, verification and trigger under one
     assert.equal(blocked.state, 'blocked');
     assert.equal(blocked.error, 'send_unconfirmed');
     assert.equal(blocked.dispatched, true);
-    assert.deepEqual(calls, ['clear', 'open', 'unconfirmed text', 'return']);
+    assert.deepEqual(calls, ['open', 'clear', 'unconfirmed text', 'return']);
 
     const second = await send('canceled text');
     const third = await send('remaining text');
@@ -1252,7 +1253,7 @@ test('queued send keeps open, cleanup, paste, verification and trigger under one
     const sent = await waitForJob(srv.url, third.job_id);
     assert.equal(sent.state, 'sent');
     assert.equal(sent.send_verified, true);
-    assert.deepEqual(calls, ['clear', 'open', 'unconfirmed text', 'return', 'clear', 'open', 'remaining text', 'return']);
+    assert.deepEqual(calls, ['open', 'clear', 'unconfirmed text', 'return', 'open', 'clear', 'remaining text', 'return']);
     assert.equal((await call('woc_queue_status', { job_id: first.job_id })).state, 'blocked');
     assert.ok(!srv.logs.join('\n').includes('unconfirmed text'));
   } finally {
@@ -1264,16 +1265,21 @@ test('queued image validates MIME, stages once and stops if a human arrives befo
   const clean = makeTestFingerprint({ editorGray: emptyEditorGray() });
   const staged = makeTestFingerprint();
   const png = makeTestPng(1, 1);
-  let frame = clean;
+  let frame = staged;
   let viewers = 0;
   let pasted = 0;
   let returns = 0;
+  const calls: string[] = [];
+  const handlers = testChat(async () => frame);
+  handlers.click = async () => { calls.push('open'); };
   const srv = await buildMockMcpServer({
-    ...queueDeps(testChat(async () => frame)), activeVncViewerCount: () => viewers,
+    ...queueDeps(handlers), activeVncViewerCount: () => viewers,
+    clearInputInInstance: async () => { calls.push('clear'); frame = clean; },
     pasteDraftImageInInstance: async (_inst, mime, content) => {
       assert.equal(mime, 'image/png');
       assert.deepEqual(content, png);
       pasted++;
+      calls.push('paste');
       frame = staged;
       viewers = 1;
     },
@@ -1290,6 +1296,28 @@ test('queued image validates MIME, stages once and stops if a human arrives befo
     assert.equal(blocked.dispatched, 'no');
     assert.equal(pasted, 1);
     assert.equal(returns, 0);
+    assert.deepEqual(calls, ['open', 'clear', 'paste']);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('queued image pauses without pasting if the target draft was not cleared', async () => {
+  const draft = makeTestFingerprint();
+  const srv = await buildMockMcpServer({
+    ...queueDeps(testChat(async () => draft)),
+    clearInputInInstance: async () => {}, // The desktop still shows the draft after clearing.
+    pasteDraftImageInInstance: async () => assert.fail('must not paste into an uncleared composer'),
+    sendReturnInInstance: async () => assert.fail('must not send an uncleared draft'),
+  });
+  try {
+    const job = await mcpCall(srv.url, 'woc_queue_send', {
+      ...queueInstance, username: 'wxid_test', kind: 'image',
+      image_base64: makeTestPng(1, 1).toString('base64'), mime_type: 'image/png',
+    });
+    const status = await waitForJob(srv.url, job.job_id);
+    assert.equal(status.state, 'blocked');
+    assert.equal(status.error, 'editor_cleanup_unconfirmed');
   } finally {
     await srv.close();
   }
@@ -1662,6 +1690,7 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
   let returns = 0;
   const srv = await buildMockMcpServer({
     ...queueDeps(testChat(async () => frame)),
+    clearInputInInstance: async () => assert.fail('video must not clear a draft'),
     probeFileInInstance: async (_inst, opts) => ({
       resolvedPath: opts.path,
       name: 'clip.mp4',
@@ -1731,6 +1760,16 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
     assert.equal(txtPayload.kind, 'file');
     const sendTxt = await mcpCall(srv.url, 'woc_queue_send', { ...args, file_token: txtPayload.file_token });
     assert.equal(sendTxt.error, 'unsupported_video_content');
+
+    frame = makeTestFingerprint();
+    const withDraft = await mcpCall(srv.url, 'woc_queue_send', {
+      ...queueInstance, username: 'wxid_test', kind: 'video', path: '/config/Desktop/clip.mp4',
+    });
+    const draftStatus = await waitForJob(srv.url, withDraft.job_id);
+    assert.equal(draftStatus.state, 'blocked');
+    assert.equal(draftStatus.error, 'existing_draft');
+    assert.equal(dispatched.length, 1);
+    assert.equal(returns, 1);
   } finally {
     await srv.close();
   }
