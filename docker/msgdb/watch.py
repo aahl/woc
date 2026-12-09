@@ -149,7 +149,7 @@ def collect(
                 else:
                     preview = ""
                 media_info = None
-                if base_type in media_mod.IMAGE_TYPES or base_type in media_mod.VIDEO_TYPES:
+                if base_type in media_mod.MEDIA_TYPES:
                     media_info = media_mod.peek(reader, files, chat, local_id)
                 out.append(
                     {

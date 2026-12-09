@@ -27,6 +27,8 @@ MEDIA_MAX_MB = 10
 TMP_MAX_AGE = 24 * 3600
 IMAGE_TYPES = {3}
 VIDEO_TYPES = {43}
+FILE_TYPES = {49}  # appmsg type=6 才真正是文件；peek 内部再按 XML 过滤
+MEDIA_TYPES = IMAGE_TYPES | VIDEO_TYPES | FILE_TYPES
 
 SIGS = (
     (b"\xff\xd8\xff", "image/jpeg", "jpg"),

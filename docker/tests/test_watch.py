@@ -8,6 +8,7 @@ import hashlib
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -17,6 +18,11 @@ from msgdb import watch  # noqa: E402
 
 GROUP = "123@chatroom"
 SELF = "wxid_self"
+
+FILE_XML = (
+    '<?xml version="1.0"?><msg><appmsg><title>demo.txt</title><type>6</type>'
+    "<appattach><totallen>50</totallen></appattach></appmsg></msg>"
+)
 
 
 def zstd(data: bytes) -> bytes:
@@ -81,10 +87,15 @@ def build(root: Path) -> None:
         (1, 11, 1, 1, 1700000001, "wxid_other:\n@AnBot 你好", src(SELF)),
         (2, 12, 3, 1, 1700000002, b"\x00\x01binary", None),
         (3, 13, 1, 1, 1700000003, "wxid_other:\n普通消息", src("wxid_x")),
+        (4, 14, 49, 1, 1700000004, FILE_XML, None),
     ]
     con.executemany(f"INSERT INTO {table} VALUES(?,?,?,?,?,?,?)", rows)
     con.commit()
     con.close()
+
+    fdir = root / "files" / "wxid_test" / "msg" / "file" / time.strftime("%Y-%m", time.localtime(1700000004))
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "demo.txt").write_bytes(b"F" * 50)
 
 
 def main() -> int:
@@ -94,13 +105,13 @@ def main() -> int:
 
     # 1) 对齐游标：不返回历史，给出 latest
     align = watch.collect(root, files, [(GROUP, -1)], do_sync=False)
-    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 3
+    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 4
     assert align["chats"][GROUP]["name"] == "测试群"
     print("1. 游标对齐不返回历史 ✓")
 
     # 2) 增量：@ 判定、名称、摘要
     out = watch.collect(root, files, [(GROUP, 0)], do_sync=False)
-    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3]
+    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3, 4]
     at = out["messages"][0]
     assert at["mention_self"] is True and at["preview"] == "@AnBot 你好"
     assert at["sender_name"] == "小B备注" and at["chat_name"] == "测试群"
@@ -109,12 +120,12 @@ def main() -> int:
     print("2. @ 判定、名称与摘要 ✓")
 
     # 3) 非文本不卡游标：游标推到 latest
-    assert out["chats"][GROUP]["next_cursor"] == 3
+    assert out["chats"][GROUP]["next_cursor"] == 4
     print("3. 游标越过非文本消息 ✓")
 
     # 4) 只取增量
     tail = watch.collect(root, files, [(GROUP, 2)], do_sync=False)
-    assert [m["local_id"] for m in tail["messages"]] == [3]
+    assert [m["local_id"] for m in tail["messages"]] == [3, 4]
     print("4. since 之后只返回增量 ✓")
 
     # 4b) 私聊一律算被 @（没有 atuserlist 也成立）
@@ -127,6 +138,12 @@ def main() -> int:
     missing = watch.collect(root, files, [("nope@chatroom", 0)], do_sync=False)
     assert missing["chats"]["nope@chatroom"]["error"] == "chat_not_found"
     print("5. 未知会话明确报错 ✓")
+
+    # 6) 文件消息（49）在事件流里也带 media，含 size
+    fm = out["messages"][3]
+    assert fm["local_id"] == 4 and fm["media"]["kind"] == "file"
+    assert fm["media"]["size"] == 50 and fm["media"]["exists"] is True
+    print("6. 文件消息带 media/size ✓")
     return 0
 
 
