@@ -95,6 +95,59 @@ def build(root: Path, files: Path) -> None:
     vid.mkdir(parents=True)
     (vid / f"{MD5_V}.mp4").write_bytes(b"\x00\x00\x00\x20ftypisom" + b"\x00" * 64)
 
+    # 文件消息：49/appmsg type=6，原始文件名落盘（实测映射方式）
+    file_ok = (
+        '<?xml version="1.0"?><msg><appmsg><title>demo.txt</title><type>6</type>'
+        "<appattach><totallen>50</totallen></appattach></appmsg></msg>"
+    )
+    file_evil = (
+        '<?xml version="1.0"?><msg><appmsg><title>../../evil.txt</title><type>6</type>'
+        "<appattach><totallen>10</totallen></appattach></appmsg></msg>"
+    )
+    file_glob = (
+        '<?xml version="1.0"?><msg><appmsg><title>*</title><type>6</type>'
+        "<appattach><totallen>4</totallen></appattach></appmsg></msg>"
+    )
+    file_bracket = (
+        '<?xml version="1.0"?><msg><appmsg><title>a[1].txt</title><type>6</type>'
+        "<appattach><totallen>7</totallen></appattach></appmsg></msg>"
+    )
+    text_like_file = (
+        '<?xml version="1.0"?><msg><appmsg><title>x.txt</title><type>6</type>'
+        "<appattach><totallen>1</totallen></appattach></appmsg></msg>"
+    )
+    con = sqlite3.connect(base / "message" / "message_0.db")
+    con.execute("CREATE TABLE Name2Id(rowid INT PRIMARY KEY, user_name TEXT)")
+    tbl = "Msg_" + hashlib.md5(CHAT.encode()).hexdigest()
+    con.execute(
+        f"CREATE TABLE {tbl}(local_id INT PRIMARY KEY, server_id INT, local_type INT, "
+        "real_sender_id INT, create_time INT, message_content, WCDB_CT_message_content INT)"
+    )
+    con.executemany(
+        f"INSERT INTO {tbl} VALUES(?,?,?,?,?,?,?)",
+        [
+            (5, 51, 49, 1, TS, file_ok, 0),
+            (6, 52, 49, 1, TS, file_evil, 0),
+            (7, 53, 49, 1, TS, file_ok.replace("demo.txt", "absent.txt"), 0),
+            # 8：49 类但 zstd 帧非法（magic 对、内容坏）→ 不能崩
+            (8, 54, 49, 1, TS, b"\x28\xb5\x2f\xfd" + b"\x00" * 8, 0),
+            # 9：文件名含 [ ]，且只存在于另一个月份 → 跨月按字面命中
+            (9, 55, 49, 1, TS, file_bracket, 0),
+            # 10：文件名是 glob 元字符 * → 不能命中别的文件
+            (10, 56, 49, 1, TS, file_glob, 0),
+            # 11：普通文本（type=1），正文恰好含 <type>6</type> → 不算文件
+            (11, 57, 1, 1, TS, text_like_file, 0),
+        ],
+    )
+    con.commit()
+    con.close()
+    fdir = files / ACCOUNT / "msg" / "file" / m
+    fdir.mkdir(parents=True)
+    (fdir / "demo.txt").write_bytes(b"F" * 50)
+    other = files / ACCOUNT / "msg" / "file" / "2025-01"
+    other.mkdir(parents=True)
+    (other / "a[1].txt").write_bytes(b"B" * 7)
+
     kv = files.parent / ".xwechat" / "net" / "kvcomm"
     kv.mkdir(parents=True)
     (kv / f"key_{CODE}_1_1_1_3600_input.statistic").write_bytes(b"x")
@@ -157,6 +210,70 @@ def main() -> int:
     except media.MediaError as exc:
         assert exc.code in ("v2_decode_failed", "v2_bad_length"), exc.code
     print("7. 坏容器明确报错 ✓")
+
+    # 6b) peek 文件消息
+    pf = media.peek(reader, files, CHAT, 5)
+    assert pf["kind"] == "file" and pf["exists"] is True and pf["size"] == 50
+    print("6b. peek 文件消息 ✓")
+
+    # 8) 文件消息：原始文件名落盘
+    meta = media.locate(reader, files, root, CHAT, 5, do_sync=False)
+    assert meta["kind"] == "file" and meta["filename"] == "demo.txt"
+    assert Path(meta["path"]).read_bytes() == b"F" * 50
+    print("8. 文件消息下载 ✓")
+
+    # 8b) 路径穿越：恶意文件名 → media_not_found，绝不落盘
+    try:
+        media.locate(reader, files, root, CHAT, 6, do_sync=False)
+        raise AssertionError("恶意文件名应当被拒绝")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_found"
+    assert not (files.parent / "evil.txt").exists()
+    print("8b. 文件名路径穿越防护 ✓")
+
+    # 8c) 文件在映射但未下载
+    try:
+        media.locate(reader, files, root, CHAT, 7, do_sync=False)
+        raise AssertionError("应当报 media_not_downloaded")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_downloaded"
+    print("8c. 文件未下载错误码 ✓")
+
+    # 8d) 非 49 类文本即使含 <type>6</type> 也不当文件
+    try:
+        media.locate(reader, files, root, CHAT, 11, do_sync=False)
+        raise AssertionError("文本消息不应被当成文件")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_found"
+    print("8d. 文本不误判为文件 ✓")
+
+    # 8e) zstd 帧非法 → media_not_found，不抛 AttributeError
+    try:
+        media.locate(reader, files, root, CHAT, 8, do_sync=False)
+        raise AssertionError("坏 zstd 帧应当报 media_not_found")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_found"
+    print("8e. 坏 zstd 帧不崩 ✓")
+
+    # 8f) 文件名是 glob 元字符时不误命中别的文件
+    try:
+        media.locate(reader, files, root, CHAT, 10, do_sync=False)
+        raise AssertionError("不应命中其它文件")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_downloaded"
+    print("8f. glob 元字符不串文件 ✓")
+
+    # 8g) 含 [ ] 的真实文件名，跨月回落按字面命中
+    meta = media.locate(reader, files, root, CHAT, 9, do_sync=False)
+    assert meta["kind"] == "file" and meta["filename"] == "a[1].txt"
+    assert Path(meta["path"]).read_bytes() == b"B" * 7
+    print("8g. 含方括号文件名跨月命中 ✓")
+
+    # 8h) 映射库缺失时文件消息仍可下载（文件不走映射）
+    (store.plain_root(root) / ACCOUNT / "message" / "message_resource.db").unlink()
+    meta = media.locate(reader, files, root, CHAT, 5, do_sync=False)
+    assert meta["kind"] == "file" and meta["filename"] == "demo.txt"
+    print("8h. 映射库缺失仍能下文件 ✓")
 
     reader.close()
     print("全部通过")

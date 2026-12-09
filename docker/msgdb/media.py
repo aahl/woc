@@ -12,6 +12,9 @@ docker getArchive 取走；同名覆盖，超过 24 小时的旧文件在下次�
 from __future__ import annotations
 
 import hashlib
+import mimetypes
+import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -138,6 +141,70 @@ def _resource_row(reader: "query.Reader", chat: str, local_id: int):
     return row
 
 
+def _file_payload(reader: "query.Reader", chat: str, local_id: int) -> dict | None:
+    """49 类文件消息（appmsg type=6）：从消息 XML 取文件名与大小。
+
+    文件不走 message_resource 的 md5 映射：客户端把收到的文件按**原始文件名**落在
+    `msg/file/<年-月>/`。找不到消息表或不是文件消息返回 None。文件名来自聊天内容
+    （外部可控），一律取 basename 并拒绝目录分隔符，防止路径穿越。
+    """
+    try:
+        con, table = reader._msg_db(chat)
+    except query.QueryError:
+        return None
+    row = con.execute(f"SELECT * FROM {table} WHERE local_id=?", (local_id,)).fetchone()
+    if not row:
+        return None
+    if (int(row["local_type"]) & 0xFFFFFFFF) != 49:
+        return None  # 只有 49 类 appmsg 才可能是文件；文本里出现 <type>6</type> 不算
+    raw = row["message_content"]
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "replace")
+    if not raw:
+        return None
+    if raw[:4] == b"\x28\xb5\x2f\xfd":
+        unpacked = query.zstd_decompress(raw)
+        if unpacked is None:  # 帧非法/超限：当作非文件，不抛 AttributeError
+            return None
+        xml = unpacked.decode("utf-8", "replace")
+    else:
+        xml = raw.decode("utf-8", "replace")
+    if "<type>6</type>" not in xml:
+        return None  # 49 类里只有文件（type=6）有本体
+    m = re.search(r"<title>(.*?)</title>", xml, re.S)
+    if not m:
+        return None
+    filename = re.sub(r"<!\[CDATA\[|\]\]>", "", m.group(1)).strip()
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    filename = os.path.basename(filename)
+    tot = re.search(r"<totallen>(\d+)</totallen>", xml)
+    return {
+        "filename": filename,
+        "size": int(tot.group(1)) if tot else None,
+        "create_time": int(row["create_time"] or 0),
+    }
+
+
+def _file_candidates(files_root: Path, account: str, payload: dict) -> list[Path]:
+    """文件消息的候选路径：先按消息月份，找不到再扫全部月份。
+
+    文件名来自聊天内容，含 `*` `?` `[` 等字符时不能拼进 glob（会命中别的文件），
+    这里一律用字面量拼接，逐个月份目录去比对。
+    """
+    name = payload["filename"]
+    base = files_root / account / "msg" / "file"
+    out = [base / _month(payload["create_time"]) / name]
+    if base.is_dir():
+        for d in sorted(base.iterdir()):
+            if not d.is_dir():
+                continue
+            cand = d / name
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _candidates(files_root: Path, account: str, chat: str, row) -> tuple[list[tuple[Path, str, str]], str]:
     """按优先级返回 ([(路径, kind, variant)], 文件 md5)。"""
     md5 = _file_md5(row["packed_info"])
@@ -176,40 +243,73 @@ def locate(
         with store.SyncLock(root):
             sync_mod.sync(root, files_root, passphrase)
 
-    row = _resource_row(reader, chat, local_id)
-    cands, md5 = _candidates(files_root, reader.account, chat, row)
-    for path, kind, variant in cands:
-        if not path.exists():
-            continue
-        if kind == "video":
-            mime = "video/mp4"
+    # 路径 A：message_resource 映射（图片 / 视频）
+    row = None
+    cands = None
+    md5 = ""
+    resource_error: query.QueryError | None = None
+    try:
+        row = _resource_row(reader, chat, local_id)
+        cands, md5 = _candidates(files_root, reader.account, chat, row)
+    except MediaError as exc:
+        if exc.code != "media_not_found":
+            raise  # 图片/视频的 media_not_downloaded 直接上报，不进文件分支
+    except query.QueryError as exc:
+        resource_error = exc  # 映射库缺失/损坏 → 仍尝试文件分支（文件不走映射）
+
+    if cands:
+        for path, kind, variant in cands:
+            if not path.exists():
+                continue
+            if kind == "video":
+                return {
+                    "kind": kind, "variant": variant, "path": str(path), "size": path.stat().st_size,
+                    "mime": "video/mp4", "file_md5": md5, "create_time": row["message_create_time"],
+                }
+            # 图片：V2 解码 → 落 tmp
+            blob = path.read_bytes()
+            payload = decode_v2(blob, files_root, reader.account)
+            if len(payload) > MEDIA_MAX_MB * 1024 * 1024:
+                raise MediaError("media_too_large", f"{len(payload)} B")
+            guessed = _guess(payload)
+            mime, ext = guessed if guessed else ("application/octet-stream", "bin")
+            if mime == "application/octet-stream" and b"wxgf" in payload[:16]:
+                payload, mime, ext = _wxgf_to_png(payload), "image/png", "png"
+            tmp = store.tmp_dir(root)
+            out = tmp / f"{md5}.{ext}"
+            out.write_bytes(payload)
+            try:  # 顺手清扫过期临时文件
+                now = time.time()
+                for old in tmp.iterdir():
+                    if old != out and now - old.stat().st_mtime > TMP_MAX_AGE:
+                        old.unlink(missing_ok=True)
+            except OSError:
+                pass
             return {
-                "kind": kind, "variant": variant, "path": str(path), "size": path.stat().st_size,
+                "kind": "image", "variant": variant, "path": str(out), "size": len(payload),
                 "mime": mime, "file_md5": md5, "create_time": row["message_create_time"],
             }
-        # 图片：V2 解码 → 落 tmp
-        blob = path.read_bytes()
-        payload = decode_v2(blob, files_root, reader.account)
-        if len(payload) > MEDIA_MAX_MB * 1024 * 1024:
-            raise MediaError("media_too_large", f"{len(payload)} B")
-        guessed = _guess(payload)
-        mime, ext = guessed if guessed else ("application/octet-stream", "bin")
-        if mime == "application/octet-stream" and b"wxgf" in payload[:16]:
-            payload, mime, ext = _wxgf_to_png(payload), "image/png", "png"
-        tmp = store.tmp_dir(root)
-        out = tmp / f"{md5}.{ext}"
-        out.write_bytes(payload)
-        try:  # 顺手清扫过期临时文件
-            now = time.time()
-            for old in tmp.iterdir():
-                if old != out and now - old.stat().st_mtime > TMP_MAX_AGE:
-                    old.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return {
-            "kind": "image", "variant": variant, "path": str(out), "size": len(payload),
-            "mime": mime, "file_md5": md5, "create_time": row["message_create_time"],
-        }
+        raise MediaError("media_not_downloaded", f"{chat}#{local_id} 的文件不在磁盘上")
+
+    # 路径 B：文件消息（49/appmsg type=6，原始文件名落盘，无 md5 映射）
+    info = _file_payload(reader, chat, local_id)
+    if info is None:
+        if resource_error is not None:
+            raise resource_error  # 映射库都读不到，别把「库缺失」误报成 media_not_found
+        raise MediaError("media_not_found", f"{chat}#{local_id} 不是媒体或文件消息")
+    for path in _file_candidates(files_root, reader.account, info):
+        if path.exists():
+            size = path.stat().st_size
+            if size > MEDIA_MAX_MB * 1024 * 1024:
+                raise MediaError("media_too_large", f"{size} B")
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            return {
+                "kind": "file", "variant": "original", "path": str(path), "size": size,
+                "mime": mime,
+                # 句柄绑定的 md5 用「文件名:大小」合成即可：下载端点按 chat+local_id 现场重定位，不信任包裹里的 md5
+                "file_md5": hashlib.md5(f"file:{info['filename']}:{size}".encode()).hexdigest(),
+                "create_time": info["create_time"], "filename": info["filename"],
+            }
     raise MediaError("media_not_downloaded", f"{chat}#{local_id} 的文件不在磁盘上")
 
 
@@ -223,22 +323,36 @@ def peek(
 
     缓存里没有映射库（老缓存/首次 sync 前）或映射缺失一律返回 None，事件流照常推消息本体。
     """
+    row = None
+    cands = None
+    md5 = ""
     try:
         row = _resource_row(reader, chat, local_id)
         cands, md5 = _candidates(files_root, reader.account, chat, row)
     except (MediaError, query.QueryError):
+        pass  # resource 没有这条 → 尝试文件消息分支
+    if cands:
+        for path, kind, variant in cands:
+            if path.exists():
+                return {
+                    "kind": kind, "variant": variant, "size": path.stat().st_size,
+                    "file_md5": md5, "create_time": row["message_create_time"], "exists": True,
+                }
+        return {"kind": cands[0][1], "variant": cands[0][2], "size": None,
+                "file_md5": md5, "create_time": row["message_create_time"], "exists": False}
+    info = _file_payload(reader, chat, local_id)
+    if info is None:
         return None
-    for path, kind, variant in cands:
+    for path in _file_candidates(files_root, reader.account, info):
         if path.exists():
             return {
-                "kind": kind, "variant": variant, "size": path.stat().st_size,
-                "file_md5": md5, "create_time": row["message_create_time"], "exists": True,
+                "kind": "file", "variant": "original", "size": path.stat().st_size,
+                "file_md5": hashlib.md5(f"file:{info['filename']}:{path.stat().st_size}".encode()).hexdigest(),
+                "create_time": info["create_time"], "exists": True,
             }
-    first = cands[0][1] if cands else None
-    if first:
-        return {"kind": first, "variant": cands[0][2], "size": None,
-                "file_md5": md5, "create_time": row["message_create_time"], "exists": False}
-    return None
+    return {"kind": "file", "variant": "original", "size": info["size"],
+            "file_md5": hashlib.md5(f"file:{info['filename']}:{info['size']}".encode()).hexdigest(),
+            "create_time": info["create_time"], "exists": False}
 
 
 def _wxgf_to_png(payload: bytes) -> bytes:
