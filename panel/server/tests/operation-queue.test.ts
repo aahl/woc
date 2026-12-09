@@ -12,7 +12,7 @@ function enqueue(queue: OperationQueue, instance: string, run: () => Promise<Que
 }
 
 test('starts at most two instances and never starts the next job on a busy instance', async () => {
-  const queue = new OperationQueue(Date.now, () => 0);
+  const queue = new OperationQueue(Date.now, () => undefined);
   const first = Promise.withResolvers<QueueAttempt>();
   const second = Promise.withResolvers<QueueAttempt>();
   const starts: string[] = [];
@@ -47,7 +47,7 @@ test('starts at most two instances and never starts the next job on a busy insta
 
 test('paused work expires without dispatch, while the blocked marker survives until explicit resume', async () => {
   let now = 1000;
-  const queue = new OperationQueue(() => now, () => 0);
+  const queue = new OperationQueue(() => now, () => undefined);
   try {
     const blocked = enqueue(queue, 'a', async () => ({ state: 'blocked', error: 'focus_mismatch', dispatched: 'no' }));
     await setImmediate();
@@ -77,7 +77,7 @@ test('paused work expires without dispatch, while the blocked marker survives un
 });
 
 test('pending image quota is released on cancellation and oversize admission has no side effects', () => {
-  const queue = new OperationQueue(Date.now, () => Infinity);
+  const queue = new OperationQueue(Date.now, () => ({ reason: 'send_in_progress', retryAfterMs: Infinity }));
   try {
     let admitted = 0;
     const admit = () => { admitted++; return { ok: true, run: async () => opened } as const; };
@@ -94,6 +94,55 @@ test('pending image quota is released on cancellation and oversize admission has
     assert.equal(canceled.state, 'canceled');
     assert.equal(queue.enqueue('last', 'image', bytes, undefined, admit).ok, true);
     assert.equal(admitted, 9);
+  } finally {
+    queue.close();
+  }
+});
+
+test('only the queue head reports its wait and a canceled head does not carry its wait forward', async () => {
+  let now = 1000;
+  const queue = new OperationQueue(() => now, () => undefined);
+  try {
+    for (const reason of ['human_in_control', 'input_busy', 'rate_limited'] as const) {
+      const head = enqueue(queue, 'a', async () => ({ reason, retryAfterMs: 10_000 }));
+      const next = enqueue(queue, 'a', async () => opened);
+      await setImmediate();
+      now += 1000;
+      const summary = queue.status('a');
+      assert.ok('head_job_id' in summary);
+      assert.equal(summary.head_job_id, head);
+      assert.equal(summary.wait_reason, reason);
+      assert.equal(summary.retry_after_ms, reason === 'rate_limited' ? 9000 : undefined);
+      const headStatus = queue.status('a', head);
+      assert.ok('position' in headStatus);
+      assert.equal(headStatus.position, 1);
+      assert.equal(headStatus.wait_reason, reason);
+      const nextStatus = queue.status('a', next);
+      assert.ok('position' in nextStatus);
+      assert.equal(nextStatus.position, 2);
+      assert.equal(nextStatus.wait_reason, undefined);
+      queue.cancel('a', head);
+      await setImmediate();
+      const finished = queue.status('a', next);
+      assert.ok('state' in finished);
+      assert.equal(finished.state, 'opened');
+    }
+  } finally {
+    queue.close();
+  }
+});
+
+test('a send waiting on the global limiter reports the remaining delay without running', () => {
+  let now = 1000;
+  const queue = new OperationQueue(() => now, () => ({ reason: 'rate_limited', retryAfterMs: 10_000 - now }));
+  try {
+    const job = queue.enqueue('a', 'text', 0, undefined, () => ({ ok: true, run: async () => assert.fail('rate limited') }));
+    assert.ok('job_id' in job);
+    now += 500;
+    const status = queue.status('a', job.job_id);
+    assert.ok('position' in status);
+    assert.equal(status.wait_reason, 'rate_limited');
+    assert.equal(status.retry_after_ms, 8500);
   } finally {
     queue.close();
   }

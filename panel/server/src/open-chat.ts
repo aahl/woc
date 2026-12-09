@@ -1,6 +1,6 @@
 import type { Instance } from './store.js';
 import {
-  clickChatSearchResult, dismissChatSearch, encodeGrayPng, MIN_HEADER_INK_PIXELS, parsePngDimensions,
+  clickChatSearchResult, dismissChatSearch, encodeGrayPng, InputCommandError, MIN_HEADER_INK_PIXELS, parsePngDimensions,
   searchChatInInstance, type ChatSearchPopup, type SessionFingerprint,
 } from './mcp-desktop.js';
 import { msgdbOpenChatTarget, type MsgdbResult } from './msgdb.js';
@@ -129,7 +129,9 @@ export async function openChat(inst: Instance, username: string, deps: OpenChatD
       return { ok: true, fingerprint: fp };
     } catch (e) {
       const code = e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'open_chat_failed';
-      if (!popup && !clicked && code === 'human_in_control') desktopUncertain = false;
+      // A pre-input rejection during search has no popup to clean up. The same
+      // rejection after search does not prove the popup or chat is unchanged.
+      if (!popup && !clicked && e instanceof InputCommandError && e.dispatched === 'no') desktopUncertain = false;
       return failure(code);
     }
   };

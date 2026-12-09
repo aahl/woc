@@ -9,11 +9,13 @@ export type QueueOutcome =
 
 type JobStatus = { state: 'queued' | 'running' | 'canceled' | 'expired' } | QueueOutcome;
 type Kind = 'open' | 'text' | 'image' | 'video';
-export type QueueAttempt = QueueOutcome | { retryAfterMs: number };
+type QueueWait = { reason: 'human_in_control' | 'input_busy' | 'rate_limited' | 'send_in_progress'; retryAfterMs: number };
+export type QueueAttempt = QueueOutcome | QueueWait;
+interface WaitView { wait_reason?: QueueWait['reason']; retry_after_ms?: number }
 interface QueueError { ok: false; error: string }
 interface QueueSnapshot { paused: boolean; blocked_job_id: string | null }
 type JobView = { ok: true; job_id: string; instance_id: string; kind: Kind;
-  queued_at: number; finished_at?: number; duplicate?: true } & QueueSnapshot & JobStatus;
+  queued_at: number; finished_at?: number; duplicate?: true; position?: number } & QueueSnapshot & JobStatus & WaitView;
 type Admission = { ok: false; error: string } | { ok: true; run: () => Promise<QueueAttempt> };
 interface Job {
   job_id: string;
@@ -30,7 +32,7 @@ interface InstanceQueue {
   pending: Job[];
   running?: Job;
   blocked?: Job;
-  retryAt?: number;
+  retry?: { reason: QueueWait['reason']; at: number };
 }
 
 const PENDING_TTL_MS = 10 * 60_000;
@@ -55,7 +57,7 @@ export class OperationQueue {
   private scheduled = false;
   private closed = false;
 
-  constructor(private readonly now: () => number, private readonly delay: (kind: Kind) => number) {}
+  constructor(private readonly now: () => number, private readonly dispatchWait: (kind: Kind) => QueueWait | undefined) {}
 
   enqueue(instanceId: string, kind: Kind, bytes: number, request: Job['request'], admit: () => Admission): JobView | QueueError {
     this.expire();
@@ -98,6 +100,7 @@ export class OperationQueue {
     return { ok: true, instance_id: instanceId, ...this.queueStatus(queue),
       blocked_reason: queue?.blocked?.status.state === 'blocked' ? queue.blocked.status.error : null,
       running_job_id: queue?.running?.job_id ?? null,
+      head_job_id: queue?.pending[0]?.job_id ?? null, ...this.headWait(queue),
       queued_job_ids: queue?.pending.map((job) => job.job_id) ?? [] };
   }
 
@@ -109,7 +112,7 @@ export class OperationQueue {
     const queue = this.instances.get(instanceId)!;
     const index = queue.pending.indexOf(job);
     queue.pending.splice(index, 1);
-    if (index === 0) queue.retryAt = undefined;
+    if (index === 0) queue.retry = undefined;
     this.finish(job, { state: 'canceled' });
     this.schedule();
     return this.view(job);
@@ -141,10 +144,27 @@ export class OperationQueue {
     return { paused: !!queue?.blocked, blocked_job_id: queue?.blocked?.job_id ?? null };
   }
 
+  private headWait(queue?: InstanceQueue): WaitView {
+    const head = queue?.pending[0];
+    if (!head || !queue || queue.running || queue.blocked) return {};
+    const retry = queue.retry;
+    const remaining = retry ? retry.at - this.now() : 0;
+    const dispatch = this.dispatchWait(head.kind);
+    const wait = retry && remaining > (dispatch?.retryAfterMs ?? 0)
+      ? { reason: retry.reason, retryAfterMs: remaining } : dispatch;
+    if (!wait) return {};
+    return wait.reason === 'rate_limited'
+      ? { wait_reason: wait.reason, retry_after_ms: wait.retryAfterMs }
+      : { wait_reason: wait.reason };
+  }
+
   private view(job: Job): JobView {
+    const queue = this.instances.get(job.instance_id);
+    const position = job.status.state === 'queued' && queue ? queue.pending.indexOf(job) + 1 : 0;
     return { ok: true, job_id: job.job_id, instance_id: job.instance_id, kind: job.kind,
       queued_at: job.queued_at, ...(job.finished_at === undefined ? {} : { finished_at: job.finished_at }),
-      ...this.queueStatus(this.instances.get(job.instance_id)), ...job.status };
+      ...this.queueStatus(queue), ...job.status,
+      ...(position ? { position, ...(position === 1 ? this.headWait(queue) : {}) } : {}) };
   }
 
   private forget(job: Job): void {
@@ -176,6 +196,7 @@ export class OperationQueue {
     for (const [id, queue] of this.instances) {
       while (queue.pending.length && queue.pending[0].queued_at + PENDING_TTL_MS <= now) {
         this.finish(queue.pending.shift()!, { state: 'expired' });
+        queue.retry = undefined;
       }
       if (!queue.pending.length && !queue.running && !queue.blocked) this.instances.delete(id);
     }
@@ -198,10 +219,10 @@ export class OperationQueue {
       const job = queue.pending[0];
       if (!job) continue;
       if (!queue.running && !queue.blocked && this.running < MAX_RUNNING) {
-        const delay = Math.max((queue.retryAt ?? 0) - this.now(), this.delay(job.kind));
+        const delay = Math.max((queue.retry?.at ?? 0) - this.now(), this.dispatchWait(job.kind)?.retryAfterMs ?? 0);
         if (delay <= 0) {
           queue.pending.shift();
-          queue.retryAt = undefined;
+          queue.retry = undefined;
           queue.running = job;
           this.running++;
           job.status = { state: 'running' };
@@ -233,7 +254,7 @@ export class OperationQueue {
     if ('retryAfterMs' in outcome) {
       job.status = { state: 'queued' };
       queue.pending.unshift(job);
-      queue.retryAt = this.now() + outcome.retryAfterMs;
+      queue.retry = { reason: outcome.reason, at: this.now() + outcome.retryAfterMs };
       this.schedule();
       return;
     }

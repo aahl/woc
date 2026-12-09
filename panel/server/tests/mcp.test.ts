@@ -22,6 +22,7 @@ import {
   countHeaderInkPixels,
   DEFAULT_EDITOR_MAX_DIFF_PIXELS,
   computeHeaderDigest,
+  InputCommandError,
   isInSendButtonZone,
   MIN_HEADER_INK_PIXELS,
   parsePngDimensions,
@@ -990,7 +991,7 @@ function queueDeps(openChatDeps: OpenChatDeps): Partial<McpDeps> {
 test('open chat through MCP returns a digest only for a unique match and verified title', async () => {
   const fp = makeTestFingerprint(); // Opening must leave a nonempty composer alone.
   const row = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
-  let mode: 'one' | 'many' | 'zero' | 'wrong-title' | 'human' = 'one';
+  let mode: 'one' | 'many' | 'zero' | 'wrong-title' | 'human' | 'focus-before-click' | 'focus-after-click' | 'dismiss-failed' = 'one';
   let clicks = 0;
   let viewers = 0;
   const srv = await buildMockMcpServer({
@@ -1000,10 +1001,18 @@ test('open chat through MCP returns a digest only for a unique match and verifie
     getControlLock: () => ({ active: false, holder: null, ageMs: null }),
     openChatDeps: {
       lookup: async () => ({ ok: true, name: '项目组 3群', kind: 'group', member_count: 430 }),
-      search: async () => ({ main: fp.wechatWindow.id, id: '444', display: ':1',
-        rect: { x: 73, y: 72, width: 425, height: 162 }, png: makeTestPng(425, 162) }),
+      search: async () => {
+        if (mode === 'focus-before-click' || mode === 'focus-after-click') {
+          throw new InputCommandError('focus_mismatch', mode === 'focus-before-click' ? 'no' : 'unknown', 'focus changed');
+        }
+        return { main: fp.wechatWindow.id, id: '444', display: ':1',
+          rect: { x: 73, y: 72, width: 425, height: 162 }, png: makeTestPng(425, 162) };
+      },
       click: async (_inst, _popup, point) => { assert.deepEqual(point, { x: 97, y: 125 }); clicks++; },
-      dismiss: async () => {}, capture: async () => fp,
+      dismiss: async () => {
+        if (mode === 'dismiss-failed') throw new InputCommandError('focus_mismatch', 'no', 'popup still open');
+      },
+      capture: async () => fp,
       ocr: async (png, crop) => {
         if (crop) {
           assert.deepEqual(crop, { x: 48, y: 109, width: 377, height: 32 });
@@ -1013,20 +1022,25 @@ test('open chat through MCP returns a digest only for a unique match and verifie
         if (parsePngDimensions(png).width !== 425) return [row(mode === 'wrong-title' ? '项目组2群(430)' : '项目组3群(430)', [10, 5, 110, 21])];
         const lines = [row('搜索网络结果', [30, 5, 112, 23])];
         if (mode !== 'zero') lines.push(row('群聊', [9, 31, 38, 48]), row('项目组3群', [55, 115, 139, 135]));
-        if (mode === 'many') lines.push(row('项目组2群', [55, 63, 139, 83]));
+        if (mode === 'many' || mode === 'dismiss-failed') lines.push(row('项目组2群', [55, 63, 139, 83]));
         return lines;
       },
     },
   });
   try {
-    for (const [sample, error, state] of [['one', null, 'opened'], ['many', 'ambiguous_chat', 'failed'], ['zero', 'chat_not_found', 'failed'],
-      ['wrong-title', 'opened_title_mismatch', 'blocked'], ['human', 'human_in_control', 'blocked']] as const) {
+    for (const [sample, error, state] of [
+      ['focus-before-click', 'focus_mismatch', 'failed'], ['one', null, 'opened'],
+      ['many', 'ambiguous_chat', 'failed'], ['zero', 'chat_not_found', 'failed'],
+      ['focus-after-click', 'focus_mismatch', 'blocked'], ['dismiss-failed', 'ambiguous_chat', 'blocked'],
+      ['wrong-title', 'opened_title_mismatch', 'blocked'], ['human', 'human_in_control', 'blocked'],
+    ] as const) {
       mode = sample;
       const before = clicks;
       const started = await mcpCall(srv.url, 'woc_open_chat', { ...queueInstance, username: '123@chatroom' });
       assert.equal(started.state, 'queued');
       const status = await waitForJob(srv.url, started.job_id);
       assert.equal(status.state, state, JSON.stringify(status));
+      assert.equal(status.paused, state === 'blocked');
       assert.equal(status.error ?? null, error);
       assert.equal(status.header_digest, error ? undefined : fp.headerDigest);
       assert.equal(clicks - before, sample === 'one' || sample === 'wrong-title' ? 1 : 0);

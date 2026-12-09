@@ -1291,7 +1291,12 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
   const pressReturn = deps.sendReturnInInstance ?? sendReturnInInstance;
   let sendInProgress = false;
   let closing = false;
-  const queue = new OperationQueue(state.now, (kind) => kind === 'open' ? 0 : sendInProgress ? Infinity : state.rateLimiter.sendDelay());
+  const queue = new OperationQueue(state.now, (kind) => {
+    if (kind === 'open') return undefined;
+    if (sendInProgress) return { reason: 'send_in_progress', retryAfterMs: Infinity };
+    const retryAfterMs = state.rateLimiter.sendDelay();
+    if (retryAfterMs > 0) return { reason: 'rate_limited', retryAfterMs };
+  });
 
   const execute = async (id: string, username: string, operation: Operation, handlers: OpenChatDeps): Promise<QueueAttempt> => {
     const inst = deps.findInstance(id);
@@ -1300,16 +1305,16 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
     const sending = operation.kind !== 'open';
     // Serialize send starts globally only to preserve the existing panel-wide send throttle.
     // Per-instance queue ordering and GUI exclusion are independent from this throttle.
-    if (sending && sendInProgress) return { retryAfterMs: 250 };
+    if (sending && sendInProgress) return { reason: 'send_in_progress', retryAfterMs: 250 };
     if (sending) sendInProgress = true;
     let desktopTouched = false;
     let trigger: 'no' | 'unknown' | true = 'no';
     try {
       return await withLock(inst, async (): Promise<QueueAttempt> => {
         if (await deps.instanceRuntime(inst) !== 'running') return failed('instance_stopped');
-        if (human()) return { retryAfterMs: 1000 };
+        if (human()) return { reason: 'human_in_control', retryAfterMs: 1000 };
         const rate = state.rateLimiter.checkAndRecord();
-        if (!rate.allowed) return { retryAfterMs: rate.retryAfterMs };
+        if (!rate.allowed) return { reason: 'rate_limited', retryAfterMs: rate.retryAfterMs };
         const capture = () => handlers.capture(inst);
         desktopTouched = true;
         await prepareDesktop(inst, human, handlers.ocr);
@@ -1319,7 +1324,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         const opened = await openChat(inst, username, handlers, human);
         if (!opened.ok) {
           if (opened.desktop_uncertain) return blocked(opened.error);
-          if (opened.error === 'human_in_control') return { retryAfterMs: 1000 };
+          if (opened.error === 'human_in_control') return { reason: 'human_in_control', retryAfterMs: 1000 };
           return failed(opened.error);
         }
         const target = await capture();
@@ -1401,7 +1406,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
           : { state: 'sent', return_dispatched: true, send_verified: true };
       });
     } catch (e) {
-      if (!desktopTouched && isInputBusy(e)) return { retryAfterMs: 250 };
+      if (!desktopTouched && isInputBusy(e)) return { reason: 'input_busy', retryAfterMs: 250 };
       const code = e instanceof InputCommandError || e instanceof VideoSendError ? e.code : 'operation_uncertain';
       return desktopTouched ? blocked(code, trigger !== 'no' ? trigger :
         e instanceof InputCommandError || e instanceof VideoSendError ? e.dispatched : 'unknown') : failed('operation_failed');
