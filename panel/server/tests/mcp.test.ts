@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { inflateSync } from 'node:zlib';
+import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
 import {
   parseAllowedHosts,
@@ -21,7 +21,6 @@ import {
   computeHeaderRegion,
   countHeaderInkPixels,
   DEFAULT_EDITOR_MAX_DIFF_PIXELS,
-  InputCommandError,
   computeHeaderDigest,
   isInSendButtonZone,
   MIN_HEADER_INK_PIXELS,
@@ -34,7 +33,6 @@ import {
   type SessionFingerprint,
   type VideoSendOptions,
   detectPaneFromStrip,
-  VideoSendError,
 } from '../src/mcp-desktop.js';
 import type { RuntimeState } from '../src/docker.js';
 import { isBlockedAddress } from '../src/media-import.js';
@@ -49,7 +47,7 @@ import {
   type McpDeps,
 } from '../src/mcp.js';
 import type { Instance } from '../src/store.js';
-import { matchesOpenChatTitle, type OcrLine } from '../src/open-chat.js';
+import { matchesOpenChatTitle, type OcrLine, type OpenChatDeps } from '../src/open-chat.js';
 
 test('mediaOrigin prefers WOC_PUBLIC_URL, else derives from request, rejects junk host', () => {
   const req = (host: string, protocol: string) => ({ hostname: host, protocol }) as any;
@@ -785,7 +783,7 @@ function makeTestFingerprint(opts: {
   const headerSize = headerRegion.width * headerRegion.height; // 280*34 = 9520
   const editorSize = editorRegion.width * editorRegion.height; // native 1:1, 1493*82 = 122426
   const headerGray = opts.headerGray ?? makeGrayBitmap(headerSize, 237, 200, 240, 25);
-  const editorGray = opts.editorGray ?? makeGrayBitmap(editorSize, 250, 100, 120, 40);
+  const editorGray = opts.editorGray ?? makeGrayBitmap(editorSize, 250, 16 * editorRegion.width + 24, 120, 40);
   const { bg: headerBg, inkPixels: headerInkPixels } = countHeaderInkPixels(headerGray);
   return {
     displayWidth,
@@ -800,27 +798,6 @@ function makeTestFingerprint(opts: {
     headerDigest: computeHeaderDigest(headerGray, headerRegion.width, headerRegion.height),
     digest: '0123456789abcdef',
   };
-}
-
-// Decodes the 8-bit grayscale, filter-0 PNGs produced by encodeGrayPng back to raw pixels.
-function decodeGrayPng(png: Buffer): { width: number; height: number; gray: Buffer } {
-  const { width, height } = parsePngDimensions(png);
-  assert.equal(png[24], 8); // bit depth
-  assert.equal(png[25], 0); // colour type: grayscale
-  const idat: Buffer[] = [];
-  for (let off = 8; off < png.length; ) {
-    const len = png.readUInt32BE(off);
-    if (png.toString('ascii', off + 4, off + 8) === 'IDAT') idat.push(png.subarray(off + 8, off + 8 + len));
-    off += 12 + len;
-  }
-  const raw = inflateSync(Buffer.concat(idat));
-  assert.equal(raw.length, (width + 1) * height);
-  const gray = Buffer.alloc(width * height);
-  for (let y = 0; y < height; y++) {
-    assert.equal(raw[y * (width + 1)], 0); // filter type None
-    raw.copy(gray, y * width, y * (width + 1) + 1, (y + 1) * (width + 1));
-  }
-  return { width, height, gray };
 }
 
 const EDITOR_BYTES = 1493 * 82;
@@ -936,7 +913,7 @@ test('computeHeaderRegion, countHeaderInkPixels, exact 1:1 header match (0px tol
   assert.equal(diffGeo.reason, 'window_geometry_mismatch');
 });
 
-test('write tools gate: MCP_ALLOW_WRITE unset/0 exposes only 7 read-only tools and rejects write tools', async () => {
+test('write tools gate: MCP_ALLOW_WRITE=0 exposes only read-only tools and rejects write tools', async () => {
   const srv = await buildMockMcpServer({ allowWrite: false });
   const rpc = async (id: number, method: string, params?: Record<string, unknown>) => {
     const res = await rawHttp(`${srv.url}/mcp`, {
@@ -969,14 +946,55 @@ test('open chat title preserves a numeric suffix in the name and only accepts a 
   assert.equal(matchesOpenChatTitle('项目组\u200b(12)(430)', '项目组(12)', 'group', 430), false);
 });
 
+const queueInstance = { instance_id: RUNNING_INST.id };
+
+async function mcpCall(url: string, name: string, args: object) {
+  const res = await rawHttp(`${url}/mcp`, { method: 'POST', headers: MCP_HEADERS,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+  assert.equal(res.status, 200);
+  return textBlock(JSON.parse(res.body));
+}
+
+async function waitForJob(url: string, jobId: string) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const body = await mcpCall(url, 'woc_queue_status', { ...queueInstance, job_id: jobId });
+    if (body.state !== 'queued' && body.state !== 'running') return body;
+    await delay(5);
+  }
+  assert.fail(`Job ${jobId} did not reach a terminal state`);
+}
+
+const ocrRow = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
+
+function testChat(capture: OpenChatDeps['capture']): OpenChatDeps {
+  return {
+    capture,
+    lookup: async () => ({ ok: true, name: '项目组', kind: 'group', member_count: 430 }),
+    search: async () => ({ main: '10485776', id: '444', display: ':1',
+      rect: { x: 73, y: 72, width: 425, height: 162 }, png: makeTestPng(425, 162) }),
+    click: async () => {}, dismiss: async () => {},
+    ocr: async (png, crop) => crop ? [ocrRow('项目组', [7, 5, 90, 26])]
+      : parsePngDimensions(png).width === 425
+        ? [ocrRow('群聊', [9, 31, 38, 48]), ocrRow('项目组', [55, 115, 139, 135])]
+        : [ocrRow('项目组(430)', [10, 5, 110, 21])],
+  };
+}
+
+function queueDeps(openChatDeps: OpenChatDeps): Partial<McpDeps> {
+  return { allowWrite: true, allowDbRead: true, openChatDeps, activeVncViewerCount: () => 0,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    prepareQueueDesktop: async () => {}, checkQueueDesktop: async () => {}, sleep: async () => {},
+    rateLimits: { sendMinIntervalMs: 0, sendMaxPerWindow: 10 } };
+}
+
 test('open chat through MCP returns a digest only for a unique match and verified title', async () => {
-  const fp = makeTestFingerprint();
+  const fp = makeTestFingerprint({ editorGray: emptyEditorGray() });
   const row = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
   let mode: 'one' | 'many' | 'zero' | 'wrong-title' | 'human' = 'one';
   let clicks = 0;
   let viewers = 0;
   const srv = await buildMockMcpServer({
-    allowWrite: true, allowDbRead: true, allowAutoSend: false,
+    ...queueDeps(testChat(async () => fp)),
     withInputLock: async (_inst, work) => work(), activeVncViewerCount: () => viewers,
     getControlLock: () => ({ active: false, holder: null, ageMs: null }),
     openChatDeps: {
@@ -1000,53 +1018,37 @@ test('open chat through MCP returns a digest only for a unique match and verifie
     },
   });
   try {
-    for (const [sample, error] of [['one', null], ['many', 'ambiguous_chat'], ['zero', 'chat_not_found'],
-      ['wrong-title', 'opened_title_mismatch'], ['human', 'human_in_control']] as const) {
+    for (const [sample, error, state] of [['one', null, 'opened'], ['many', 'ambiguous_chat', 'failed'], ['zero', 'chat_not_found', 'failed'],
+      ['wrong-title', 'opened_title_mismatch', 'blocked'], ['human', 'human_in_control', 'blocked']] as const) {
       mode = sample;
-      const call = async (name: string, args: object) => {
-        const res = await rawHttp(`${srv.url}/mcp`, { method: 'POST', headers: MCP_HEADERS,
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
-        return JSON.parse(JSON.parse(res.body).result.content[0].text);
-      };
       const before = clicks;
-      const started = await call('woc_open_chat', { instance_id: RUNNING_INST.id, username: '123@chatroom' });
-      assert.equal(started.state, 'running');
-      const status = await call('woc_open_chat_status', { instance_id: RUNNING_INST.id, job_id: started.job_id });
-      assert.equal(status.state, error ? 'failed' : 'opened', JSON.stringify(status));
+      const started = await mcpCall(srv.url, 'woc_open_chat', { ...queueInstance, username: '123@chatroom' });
+      assert.equal(started.state, 'queued');
+      const status = await waitForJob(srv.url, started.job_id);
+      assert.equal(status.state, state, JSON.stringify(status));
       assert.equal(status.error ?? null, error);
       assert.equal(status.header_digest, error ? undefined : fp.headerDigest);
       assert.equal(clicks - before, sample === 'one' || sample === 'wrong-title' ? 1 : 0);
+      if (status.paused) {
+        viewers = 0;
+        assert.equal((await mcpCall(srv.url, 'woc_queue_resume', { ...queueInstance, blocked_job_id: status.job_id })).paused, false);
+      }
     }
   } finally {
     await srv.close();
   }
 });
 
-test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->confirm/discard, guards, rate limits, privacy', async () => {
-  let fakeNow = 1_700_000_000_000;
+test('write click/scroll validate native coordinates, reject human control and block direct Send', async () => {
   let liveDisplayW = 1836;
   let liveDisplayH = 884;
   let viewers = 0;
   let controlActive = false;
-  let liveFingerprint = makeTestFingerprint();
-  let keyThrows = false;
   const clicks: ClickOptions[] = [];
   const scrolls: ScrollOptions[] = [];
-  const typed: string[] = [];
-  const cleared: string[] = [];
-  const keysSent: string[] = [];
 
   const srv = await buildMockMcpServer({
     allowWrite: true,
-    now: () => fakeNow,
-    draftTtlMs: 60_000,
-    rateLimits: {
-      writeWindowMs: 60_000,
-      writeMaxPerWindow: 40,
-      sendWindowMs: 60_000,
-      sendMaxPerWindow: 2,
-      sendMinIntervalMs: 3_000,
-    },
     activeVncViewerCount: () => viewers,
     getControlLock: () => (controlActive ? { active: true, holder: 'admin', ageMs: 500 } : { active: false, holder: null, ageMs: null }),
     wechatWindowInfo: async () => ({
@@ -1063,24 +1065,6 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
       scrolls.push(opts);
       return { displayWidth: liveDisplayW, displayHeight: liveDisplayH };
     },
-    pasteDraftInInstance: async (_inst, text) => {
-      typed.push(text);
-      // Pasting fills the input box of whichever chat is open.
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray });
-    },
-    clearInputInInstance: async (inst) => {
-      cleared.push(inst.id);
-    },
-    sendReturnInInstance: async (_inst, windowId, opts) => {
-      keysSent.push('Return');
-      assert.equal(windowId, '10485776');
-      assert.equal(opts?.focusCheck, true);
-      if (keyThrows) throw new Error('exec timeout');
-      // A real send empties the input box.
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray, editorGray: emptyEditorGray() });
-    },
-    sleep: async () => {},
-    captureSessionFingerprint: async () => liveFingerprint,
   });
 
   const rpc = async (id: number, method: string, params?: Record<string, unknown>) => {
@@ -1095,33 +1079,11 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
   };
 
   try {
-    // 1. tools/list returns exact 18 tools (11 read-only + woc_session_header + 6 write) with expected annotations
     const list = await rpc(1, 'tools/list');
-    assert.equal(list.result.tools.length, 19);
     const byName = new Map<string, any>(list.result.tools.map((t: any) => [t.name, t]));
-    assert.equal(byName.get('woc_session_header').annotations.readOnlyHint, true);
-    assert.equal(byName.get('woc_session_header').annotations.destructiveHint, false);
-    assert.deepEqual(byName.get('woc_draft_reply').inputSchema.required, ['instance_id', 'text']);
-    assert.ok(byName.get('woc_draft_reply').inputSchema.properties.expected_header_digest);
-    assert.deepEqual(byName.get('woc_draft_image').inputSchema.required, ['instance_id', 'image_base64', 'mime_type']);
-    assert.ok(byName.get('woc_draft_image').inputSchema.properties.expected_header_digest);
-    for (const ro of MCP_TOOLS) {
-      assert.equal(byName.get(ro.name).annotations.readOnlyHint, true);
-      assert.equal(byName.get(ro.name).annotations.destructiveHint, false);
-    }
-    for (const nonDest of ['woc_scroll', 'woc_draft_reply', 'woc_draft_image']) {
-      assert.equal(byName.get(nonDest).annotations.readOnlyHint, false);
-      assert.equal(byName.get(nonDest).annotations.destructiveHint, false);
-      assert.equal(byName.get(nonDest).annotations.idempotentHint, false);
-    }
-    for (const dest of ['woc_click', 'woc_confirm_send']) {
-      assert.equal(byName.get(dest).annotations.readOnlyHint, false);
-      assert.equal(byName.get(dest).annotations.destructiveHint, true);
-      assert.equal(byName.get(dest).annotations.idempotentHint, false);
-    }
-    assert.equal(byName.get('woc_discard_draft').annotations.readOnlyHint, false);
-    assert.equal(byName.get('woc_discard_draft').annotations.destructiveHint, false);
-    assert.equal(byName.get('woc_discard_draft').annotations.idempotentHint, true);
+    assert.equal(byName.get('woc_click').annotations.destructiveHint, true);
+    assert.equal(byName.get('woc_scroll').annotations.destructiveHint, false);
+    assert.equal(byName.has('woc_queue_send'), false); // OCR and database access not enabled.
 
     // 2. woc_click: happy path, send_button_click_blocked, display_size_mismatch, out-of-bounds
     const clickOk = await rpc(2, 'tools/call', {
@@ -1189,265 +1151,10 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
 
     viewers = 1;
     const viewerBlocked = await rpc(9, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'SECRET_BLOCKED_TEXT' },
+      name: 'woc_scroll',
+      arguments: { ...queueInstance, x: 100, y: 100, display_width: 1836, display_height: 884, direction: 'down' },
     });
     assert.equal(JSON.parse(viewerBlocked.result.content[0].text).error, 'human_in_control');
-    const discardBlocked = await rpc(901, 'tools/call', {
-      name: 'woc_discard_draft',
-      arguments: { instance_id: RUNNING_INST.id },
-    });
-    assert.equal(JSON.parse(discardBlocked.result.content[0].text).error, 'human_in_control');
-    assert.equal(typed.length, 0);
-    assert.equal(cleared.length, 0);
-    viewers = 0;
-
-    // 5. instance_stopped rejected on write tools without starting container
-    const stopClick = await rpc(10, 'tools/call', {
-      name: 'woc_click',
-      arguments: { instance_id: STOPPED_INST.id, x: 100, y: 100, display_width: 1836, display_height: 884 },
-    });
-    assert.equal(JSON.parse(stopClick.result.content[0].text).error, 'instance_stopped');
-
-    const stopDraft = await rpc(11, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: STOPPED_INST.id, text: 'hello' },
-    });
-    assert.equal(JSON.parse(stopDraft.result.content[0].text).error, 'instance_stopped');
-
-    const stopDiscard = await rpc(1101, 'tools/call', {
-      name: 'woc_discard_draft',
-      arguments: { instance_id: STOPPED_INST.id },
-    });
-    assert.equal(JSON.parse(stopDiscard.result.content[0].text).error, 'instance_stopped');
-
-    // 6. woc_draft_reply (clearFirst: true) + woc_confirm_send happy path + replay protection
-    const SECRET_MSG = 'PRIVATE_WECHAT_REPLY_DO_NOT_LOG_987654';
-    const draftRes = await rpc(12, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: SECRET_MSG },
-    });
-    assert.equal(draftRes.result.content.length, 4);
-    assert.deepEqual(draftRes.result.content.map((c: any) => c.type), ['image', 'text', 'image', 'image']);
-    assert.equal(draftRes.result.content[0].mimeType, 'image/png');
-    const draftMeta = JSON.parse(draftRes.result.content[1].text);
-    assert.deepEqual(draftMeta.images, ['screenshot', 'header_native', 'editor_native']);
-    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[2].data, 'base64')), { width: 280, height: 34 });
-    assert.deepEqual(parsePngDimensions(Buffer.from(draftRes.result.content[3].data, 'base64')), { width: 1493, height: 82 });
-    assert.match(draftMeta.fingerprint_summary.header_digest, /^[0-9a-f]{32}$/);
-    assert.equal(draftMeta.ok, true);
-    assert.equal(draftMeta.text_length, SECRET_MSG.length);
-    assert.equal(draftMeta.ttl_sec, 60);
-    assert.ok(draftMeta.draft_id);
-    assert.equal(draftMeta.fingerprint_summary.header_ink_pixels, 240);
-    assert.equal(typed.length, 1);
-    assert.deepEqual(typed, [SECRET_MSG]);
-
-    const confirmOk = await rpc(13, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: draftMeta.draft_id },
-    });
-    const confirmOkBody = JSON.parse(confirmOk.result.content[0].text);
-    assert.equal(confirmOkBody.sent, true);
-    assert.equal(confirmOkBody.send_verified, true);
-    assert.deepEqual(confirmOkBody.post_send, { result: 'verified', samples_taken: 3 });
-    assert.equal(confirmOkBody.samples_taken, 1);
-    assert.equal(confirmOkBody.header_check.match, true);
-    assert.equal(confirmOkBody.header_check.diff_pixels, 0);
-    assert.equal(confirmOkBody.editor_check.enforced, true);
-    assert.equal(confirmOkBody.editor_check.match, true);
-    assert.equal(confirmOkBody.editor_check.diff_pixels, 0);
-    assert.deepEqual(keysSent, ['Return']);
-
-    // 6a. Blank header rejected on woc_draft_reply with header_blank (no draft_id issued!)
-    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(280 * 34, 237, 0, 0) });
-    const blankDraftRes = await rpc(1301, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'blank-header-test' },
-    });
-    const blankDraftBody = JSON.parse(blankDraftRes.result.content[0].text);
-    assert.equal(blankDraftBody.ok, false);
-    assert.equal(blankDraftBody.error, 'header_blank');
-    assert.equal(blankDraftBody.header_ink_pixels, 0);
-    assert.equal(blankDraftBody.min_header_ink_pixels, MIN_HEADER_INK_PIXELS);
-    assert.equal(blankDraftBody.draft_id, undefined);
-    // Checked BEFORE pasting: nothing was typed, so there is no residue to clean up.
-    assert.equal(blankDraftBody.input_may_have_residual_draft, false);
-    assert.equal(typed.length, 1);
-    liveFingerprint = makeTestFingerprint();
-
-    // Replay same draft_id -> draft_not_found + input_may_have_residual_draft: true
-    const replay = await rpc(14, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: draftMeta.draft_id },
-    });
-    const replayBody = JSON.parse(replay.result.content[0].text);
-    assert.equal(replayBody.error, 'draft_not_found');
-    assert.equal(replayBody.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 1);
-
-    // 6b. woc_click and woc_scroll invalidate pending drafts
-    const dClick = JSON.parse((await rpc(1401, 'tools/call', { name: 'woc_draft_reply', arguments: { instance_id: RUNNING_INST.id, text: 'inv-click' } })).result.content[1].text).draft_id;
-    const clickInvBody = JSON.parse((await rpc(1402, 'tools/call', { name: 'woc_click', arguments: { instance_id: RUNNING_INST.id, x: 500, y: 300, display_width: 1836, display_height: 884 } })).result.content[0].text);
-    assert.equal(clickInvBody.invalidated_drafts, 1);
-    assert.equal(JSON.parse((await rpc(1403, 'tools/call', { name: 'woc_confirm_send', arguments: { instance_id: RUNNING_INST.id, draft_id: dClick } })).result.content[0].text).error, 'draft_not_found');
-
-    const dScroll = JSON.parse((await rpc(1404, 'tools/call', { name: 'woc_draft_reply', arguments: { instance_id: RUNNING_INST.id, text: 'inv-scroll' } })).result.content[1].text).draft_id;
-    const scrollInvBody = JSON.parse((await rpc(1405, 'tools/call', { name: 'woc_scroll', arguments: { instance_id: RUNNING_INST.id, x: 500, y: 300, display_width: 1836, display_height: 884, direction: 'up' } })).result.content[0].text);
-    assert.equal(scrollInvBody.invalidated_drafts, 1);
-    assert.equal(JSON.parse((await rpc(1406, 'tools/call', { name: 'woc_confirm_send', arguments: { instance_id: RUNNING_INST.id, draft_id: dScroll } })).result.content[0].text).error, 'draft_not_found');
-
-    // 6c. woc_discard_draft invalidates pending drafts and clears input box
-    const dDiscard = JSON.parse((await rpc(1407, 'tools/call', { name: 'woc_draft_reply', arguments: { instance_id: RUNNING_INST.id, text: 'to-discard' } })).result.content[1].text).draft_id;
-    const discardOk = JSON.parse((await rpc(1408, 'tools/call', { name: 'woc_discard_draft', arguments: { instance_id: RUNNING_INST.id } })).result.content[0].text);
-    assert.equal(discardOk.ok, true);
-    assert.equal(discardOk.invalidated_drafts, 1);
-    assert.equal(discardOk.input_cleared, true);
-    assert.deepEqual(cleared, [RUNNING_INST.id]);
-    assert.equal(JSON.parse((await rpc(1409, 'tools/call', { name: 'woc_confirm_send', arguments: { instance_id: RUNNING_INST.id, draft_id: dDiscard } })).result.content[0].text).error, 'draft_not_found');
-
-    // 7. Draft expired -> draft_expired + input_may_have_residual_draft: true
-    const draftExpRes = await rpc(15, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'expiring' },
-    });
-    const expId = JSON.parse(draftExpRes.result.content[1].text).draft_id;
-    fakeNow += 61_000;
-    const confirmExp = await rpc(16, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: expId },
-    });
-    const confirmExpBody = JSON.parse(confirmExp.result.content[0].text);
-    assert.equal(confirmExpBody.error, 'draft_expired');
-    assert.equal(confirmExpBody.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 1);
-
-    // 8. Wrong instance_id -> draft_instance_mismatch + consumes draft_id
-    const draftWrongRes = await rpc(17, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'wrong-inst' },
-    });
-    const wrongId = JSON.parse(draftWrongRes.result.content[1].text).draft_id;
-    const confirmWrongBody = JSON.parse((await rpc(18, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: STOPPED_INST.id, draft_id: wrongId },
-    })).result.content[0].text);
-    assert.equal(confirmWrongBody.error, 'draft_instance_mismatch');
-    assert.equal(confirmWrongBody.input_may_have_residual_draft, true);
-    const retryAfterWrong = await rpc(19, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: wrongId },
-    });
-    assert.equal(JSON.parse(retryAfterWrong.result.content[0].text).error, 'draft_not_found');
-
-    // 9. Single 1-pixel header change -> session_fingerprint_mismatch (zero tolerance!)
-    liveFingerprint = makeTestFingerprint();
-    const draftFpRes = await rpc(20, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'fp-check' },
-    });
-    const fpId = JSON.parse(draftFpRes.result.content[1].text).draft_id;
-    const onePxHeader = Buffer.from(liveFingerprint.headerGray);
-    onePxHeader[123] = onePxHeader[123] === 237 ? 236 : 237;
-    liveFingerprint = makeTestFingerprint({ headerGray: onePxHeader, editorGray: liveFingerprint.editorGray });
-    fakeNow += 5_000;
-    const confirmFpFail = JSON.parse((await rpc(21, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: fpId },
-    })).result.content[0].text);
-    assert.equal(confirmFpFail.error, 'session_fingerprint_mismatch');
-    assert.equal(confirmFpFail.input_may_have_residual_draft, true);
-    assert.equal(confirmFpFail.header_check.match, false);
-    assert.equal(confirmFpFail.header_check.diff_pixels, 1);
-    assert.equal(keysSent.length, 1);
-
-    // 9b. Editor change across all 3 samples -> editor_fingerprint_mismatch (default threshold=0)
-    liveFingerprint = makeTestFingerprint();
-    fakeNow += 61_000;
-    const draftEdRes2 = await rpc(2102, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'editor-enforced-check' },
-    });
-    const edId2 = JSON.parse(draftEdRes2.result.content[1].text).draft_id;
-    liveFingerprint = makeTestFingerprint({
-      headerGray: Buffer.from(liveFingerprint.headerGray),
-      editorGray: makeGrayBitmap(EDITOR_BYTES, 250, 400, 180, 15),
-    });
-    const confirmEdFail = JSON.parse((await rpc(2103, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: edId2 },
-    })).result.content[0].text);
-    assert.equal(confirmEdFail.error, 'editor_fingerprint_mismatch');
-    assert.equal(confirmEdFail.samples_taken, 3);
-    assert.equal(confirmEdFail.header_check.diff_pixels, 0);
-    assert.equal(confirmEdFail.editor_check.enforced, true);
-    assert.equal(confirmEdFail.editor_check.match, false);
-    assert.equal(confirmEdFail.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 1);
-
-    // 10. Window geometry mismatch -> aborted & consumed
-    liveFingerprint = makeTestFingerprint();
-    fakeNow += 61_000; // reset confirm_send window before geo-check
-    const draftGeoRes = await rpc(23, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'geo-check' },
-    });
-    const geoId = JSON.parse(draftGeoRes.result.content[1].text).draft_id;
-    liveFingerprint = makeTestFingerprint({ displayWidth: 1600, displayHeight: 900, winW: 1600, winH: 900 });
-    fakeNow += 5_000;
-    const confirmGeoFail = JSON.parse((await rpc(24, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: geoId },
-    })).result.content[0].text);
-    assert.equal(confirmGeoFail.error, 'window_geometry_mismatch');
-    assert.equal(confirmGeoFail.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 1);
-
-    // 11. Send error -> send_uncertain_no_retry, NO auto-retry, draft consumed, residual flag
-    liveFingerprint = makeTestFingerprint();
-    fakeNow += 61_000;
-    keyThrows = true;
-    const draftErrRes2 = await rpc(26, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'no-retry-2' },
-    });
-    const errId2 = JSON.parse(draftErrRes2.result.content[1].text).draft_id;
-    const confirmErr = await rpc(27, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: errId2 },
-    });
-    assert.equal(confirmErr.result.isError, true);
-    const confirmErrBody = JSON.parse(confirmErr.result.content[0].text);
-    assert.equal(confirmErrBody.error, 'send_uncertain_no_retry');
-    assert.equal(confirmErrBody.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 2); // called strictly once for this send, zero auto-retry!
-    assert.equal(JSON.parse((await rpc(28, 'tools/call', { name: 'woc_confirm_send', arguments: { instance_id: RUNNING_INST.id, draft_id: errId2 } })).result.content[0].text).error, 'draft_not_found');
-    keyThrows = false;
-
-    // 12. Rate limiting: confirm_send min interval (3s) -> rate_limited + residual flag
-    const draftRate1 = await rpc(29, 'tools/call', {
-      name: 'woc_draft_reply',
-      arguments: { instance_id: RUNNING_INST.id, text: 'rate-1' },
-    });
-    const rateId1 = JSON.parse(draftRate1.result.content[1].text).draft_id;
-    fakeNow += 500;
-    const confirmRateBlocked = await rpc(30, 'tools/call', {
-      name: 'woc_confirm_send',
-      arguments: { instance_id: RUNNING_INST.id, draft_id: rateId1 },
-    });
-    const rateBody = JSON.parse(confirmRateBlocked.result.content[0].text);
-    assert.equal(rateBody.error, 'rate_limited');
-    assert.equal(rateBody.limit_scope, 'confirm_send');
-    assert.equal(rateBody.input_may_have_residual_draft, true);
-    assert.ok(rateBody.retry_after_ms > 0);
-
-    // 13. Privacy audit log verification: zero plaintext message, zero base64 PNG, zero token
-    const allLogs = srv.logs.join('\n');
-    assert.ok(allLogs.includes('[mcp-audit]'));
-    assert.ok(!allLogs.includes(SECRET_MSG));
-    assert.ok(!allLogs.includes('SECRET_BLOCKED_TEXT'));
-    assert.ok(!allLogs.includes(TEST_TOKEN));
-    assert.ok(!allLogs.includes(draftRes.result.content[0].data));
   } finally {
     await srv.close();
   }
@@ -1494,434 +1201,95 @@ test('general write rate limiter enforces per-minute window', async () => {
   }
 });
 
-test('multi-sample early-exit EDITOR verification (blink recovery, 1-char edit rejection, Sample-2 header abort) + post-send check', async () => {
-  const baseFp = makeTestFingerprint();
-  const makeEditorDiffFp = (diffCount: number, headerChanged = false): SessionFingerprint => {
-    const hGray = Buffer.from(baseFp.headerGray);
-    if (headerChanged) hGray[10] = hGray[10] === 237 ? 20 : 237;
-    const eGray = Buffer.from(baseFp.editorGray);
-    for (let i = 0; i < diffCount; i++) {
-      eGray[1000 + i] = eGray[1000 + i] === 250 ? 20 : 250;
-    }
-    return makeTestFingerprint({ headerGray: hGray, editorGray: eGray });
-  };
-  const emptyFp = makeTestFingerprint({ editorGray: emptyEditorGray() });
-
-  let fakeNow = 1_700_000_000_000;
-  let queue: SessionFingerprint[] = [];
-  let captureCount = 0;
-  let sleeps: number[] = [];
+test('queued send keeps open, cleanup, paste, verification and trigger under one lock; uncertain send pauses FIFO', async () => {
+  const clean = makeTestFingerprint({ editorGray: emptyEditorGray() });
+  const staged = makeTestFingerprint();
+  const calls: string[] = [];
+  let frame = staged;
+  let held = false;
+  let attempts = 0;
   let viewers = 0;
-  let viewersAfterCapture = Infinity;
-  let returnError: Error | null = null;
-  let captureThrows = false;
-  const keysSent: string[] = [];
-
+  const capture = async () => { assert.equal(held, true); return frame; };
+  const handlers = testChat(capture);
+  handlers.click = async () => { assert.equal(held, true); calls.push('open'); };
   const srv = await buildMockMcpServer({
-    allowWrite: true,
-    now: () => fakeNow,
-    confirmMaxSamples: 3,
-    confirmSampleDelayMs: 350,
-    postSendSettleMs: 300,
-    sleep: async (ms) => {
-      sleeps.push(ms);
+    ...queueDeps(handlers), activeVncViewerCount: () => viewers,
+    withInputLock: async (_inst, run) => {
+      assert.equal(held, false);
+      held = true;
+      try { return await run(); } finally { held = false; }
     },
-    rateLimits: { writeMaxPerWindow: 200, sendMaxPerWindow: 50, sendMinIntervalMs: 1000 },
-    activeVncViewerCount: () => viewers,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    pasteDraftInInstance: async () => {},
+    clearInputInInstance: async () => { assert.equal(held, true); frame = clean; calls.push('clear'); },
+    pasteDraftInInstance: async (_inst, text) => { assert.equal(held, true); frame = staged; calls.push(text); },
     sendReturnInInstance: async () => {
-      keysSent.push('Return');
-      if (returnError) throw returnError;
-    },
-    captureSessionFingerprint: async () => {
-      captureCount++;
-      if (captureThrows) throw new Error('截屏执行超时');
-      if (captureCount >= viewersAfterCapture) viewers = 1;
-      return queue.shift() ?? baseFp;
+      assert.equal(held, true);
+      calls.push('return');
+      if (++attempts > 1) frame = clean;
     },
   });
-
-  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-  // Each draft takes 2 captures (pre-paste header check + post-paste fingerprint); the rest feed woc_confirm_send.
-  const draftThenConfirm = async (id: number, confirmFrames: SessionFingerprint[]) => {
-    fakeNow += 5_000;
-    queue = [baseFp, baseFp, ...confirmFrames];
-    captureCount = 0;
-    sleeps = [];
-    const draftId = textBlock(await callTool(id, 'woc_draft_reply', { instance_id: RUNNING_INST.id, text: `case-${id}` })).draft_id;
-    assert.ok(draftId);
-    return textBlock(await callTool(id + 1, 'woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: draftId }));
-  };
-
+  const call = (name: string, args: object) => mcpCall(srv.url, name, { ...queueInstance, ...args });
+  const send = (text: string) => call('woc_queue_send', { username: 'test@chatroom', kind: 'text', text });
   try {
-    // Case 1: Early-exit on Sample 1 (diff=0 -> 1 verification capture), then 3 post-send frames all differ -> verified
-    const r1 = await draftThenConfirm(1, [baseFp, emptyFp, emptyFp, emptyFp]);
-    assert.equal(r1.sent, true);
-    assert.equal(r1.send_verified, true);
-    assert.equal(r1.samples_taken, 1);
-    assert.equal(r1.editor_check.diff_pixels, 0);
-    assert.deepEqual(r1.post_send, { result: 'verified', samples_taken: 3 });
-    assert.equal(captureCount, 6); // 2 draft + 1 verify + 3 post-send
-    assert.deepEqual(sleeps, [300, 350, 350]); // no sleep before the key press
+    const first = await send('unconfirmed text');
+    const blocked = await waitForJob(srv.url, first.job_id);
+    assert.equal(blocked.state, 'blocked');
+    assert.equal(blocked.error, 'send_unconfirmed');
+    assert.equal(blocked.dispatched, true);
+    assert.deepEqual(calls, ['clear', 'open', 'unconfirmed text', 'return']);
 
-    // Case 2: Blinking-caret recovery on Sample 2 ([43, 0] -> PASS with samples_taken: 2)
-    const r2 = await draftThenConfirm(3, [makeEditorDiffFp(43), makeEditorDiffFp(0), emptyFp, emptyFp, emptyFp]);
-    assert.equal(r2.sent, true);
-    assert.equal(r2.samples_taken, 2);
-    assert.equal(r2.editor_check.diff_pixels, 0);
-    assert.equal(captureCount, 7); // 2 draft + 2 verify + 3 post-send
-    assert.deepEqual(sleeps, [350, 300, 350, 350]);
-    assert.equal(keysSent.length, 2);
-
-    // Case 3: Real 1-char edit rejected across all 3 samples ([76, 33, 33] -> editor_fingerprint_mismatch, best diff=33)
-    const r3 = await draftThenConfirm(5, [makeEditorDiffFp(76), makeEditorDiffFp(33), makeEditorDiffFp(33)]);
-    assert.equal(r3.error, 'editor_fingerprint_mismatch');
-    assert.equal(r3.samples_taken, 3);
-    assert.equal(r3.editor_check.diff_pixels, 33);
-    assert.equal(r3.editor_check.max_diff_pixels, 0);
-    assert.equal(r3.input_may_have_residual_draft, true);
-    assert.equal(captureCount, 5); // 2 draft + 3 verify, no post-send
-    assert.equal(keysSent.length, 2); // NOT sent
-
-    // Case 3b: with the pixel-exact default even a 1-pixel edit that persists in every frame is rejected
-    const r3b = await draftThenConfirm(51, [makeEditorDiffFp(1), makeEditorDiffFp(1), makeEditorDiffFp(1)]);
-    assert.equal(r3b.error, 'editor_fingerprint_mismatch');
-    assert.equal(r3b.editor_check.diff_pixels, 1);
-    assert.equal(keysSent.length, 2);
-
-    // Case 4: Header mismatch on Sample 2 immediately aborts without taking Sample 3
-    const r4 = await draftThenConfirm(7, [makeEditorDiffFp(43, false), makeEditorDiffFp(0, true), makeEditorDiffFp(0, false)]);
-    assert.equal(r4.error, 'session_fingerprint_mismatch');
-    assert.equal(r4.samples_taken, 2);
-    assert.equal(r4.header_check.diff_pixels, 1);
-    assert.equal(r4.input_may_have_residual_draft, true);
-    assert.equal(captureCount, 4); // 2 draft + 2 verify (did NOT take Sample 3!)
-    assert.equal(keysSent.length, 2);
-
-    // Case 5: Return pressed but the draft is still in the box in one post-send frame -> send_unconfirmed (never "sent: true")
-    const r5 = await draftThenConfirm(9, [baseFp, makeEditorDiffFp(43), baseFp]);
-    assert.equal(r5.ok, false);
-    assert.equal(r5.error, 'send_unconfirmed');
-    assert.equal(r5.return_dispatched, true);
-    assert.equal(r5.sent, undefined);
-    assert.deepEqual(r5.post_send, { result: 'editor_unchanged', samples_taken: 2 });
-    assert.equal(r5.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 3); // pressed exactly once, never retried
-    assert.ok(srv.logs.some((l) => l.includes('"error":"send_unconfirmed"')));
-
-    // Case 6: the chat header changes right after Return -> sent but NOT claimed as verified
-    const r6 = await draftThenConfirm(11, [baseFp, makeEditorDiffFp(0, true)]);
-    assert.equal(r6.ok, true);
-    assert.equal(r6.sent, true);
-    assert.equal(r6.send_verified, false);
-    assert.equal(r6.post_send.result, 'inconclusive');
-    assert.equal(keysSent.length, 4);
-
-    // Case 7: a human opens the desktop while the samples are being taken -> re-check blocks the key press
-    viewersAfterCapture = 4; // 2 draft captures, viewer appears during the 2nd verification sample
-    const r7 = await draftThenConfirm(13, [makeEditorDiffFp(43), baseFp]);
-    assert.equal(r7.error, 'human_in_control');
-    assert.equal(r7.sent, false);
-    assert.equal(r7.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, 4); // Return NOT pressed
+    const second = await send('canceled text');
+    const third = await send('remaining text');
+    const status = await call('woc_queue_status', {});
+    assert.equal(status.blocked_job_id, first.job_id);
+    assert.equal(status.blocked_reason, 'send_unconfirmed');
+    assert.deepEqual(status.queued_job_ids, [second.job_id, third.job_id]);
+    assert.equal((await call('woc_queue_cancel', { job_id: second.job_id })).state, 'canceled');
+    assert.equal((await call('woc_queue_resume', { blocked_job_id: third.job_id })).error, 'blocked_job_id_mismatch');
+    viewers = 1;
+    assert.equal((await call('woc_queue_resume', { blocked_job_id: first.job_id })).error, 'human_in_control');
     viewers = 0;
-    viewersAfterCapture = Infinity;
-
-    // Case 8: focus moved to another window -> focus_mismatch, Return NOT pressed, not flagged as a tool crash
-    returnError = new InputCommandError('focus_mismatch', 'no', 'focus_mismatch active=999 expected=10485776');
-    const r8 = await draftThenConfirm(15, [baseFp]);
-    assert.equal(r8.error, 'focus_mismatch');
-    assert.equal(r8.sent, false);
-    assert.equal(r8.input_may_have_residual_draft, true);
-    assert.equal(captureCount, 3); // no post-send captures
-    returnError = null;
-
-    // Case 9: the fingerprint capture itself fails during verification -> confirm_check_failed, Return NOT pressed
-    const before = keysSent.length;
-    fakeNow += 5_000;
-    queue = [baseFp, baseFp];
-    const d9 = textBlock(await callTool(17, 'woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'case-17' })).draft_id;
-    captureThrows = true;
-    const r9 = textBlock(await callTool(18, 'woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: d9 }));
-    captureThrows = false;
-    assert.equal(r9.error, 'confirm_check_failed');
-    assert.equal(r9.detail, '截屏执行超时');
-    assert.equal(r9.sent, false);
-    assert.equal(r9.input_may_have_residual_draft, true);
-    assert.equal(keysSent.length, before);
-  } finally {
-    await srv.close();
-  }
-});
-
-test('session gate: woc_session_header digest pins the chat, a new draft retires older ones, uncertain input never leaves a draft confirmable', async () => {
-  const chatA = makeTestFingerprint();
-  const chatBHeader = makeGrayBitmap(280 * 34, 237, 900, 346, 25);
-  let live = chatA;
-  let switchChatOnPaste = false;
-  let captureThrowsAfterPaste = false;
-  let clickError: Error | null = null;
-  const typed: string[] = [];
-  const clicks: ClickOptions[] = [];
-  const keysSent: string[] = [];
-  let fakeNow = 1_700_000_000_000;
-
-  const srv = await buildMockMcpServer({
-    allowWrite: true,
-    now: () => fakeNow,
-    rateLimits: { writeMaxPerWindow: 200, sendMaxPerWindow: 50, sendMinIntervalMs: 0 },
-    activeVncViewerCount: () => 0,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    sleep: async () => {},
-    pasteDraftInInstance: async (_inst, text) => {
-      typed.push(text);
-      if (switchChatOnPaste) live = makeTestFingerprint({ headerGray: chatBHeader });
-      if (captureThrowsAfterPaste) live = null as unknown as SessionFingerprint;
-    },
-    clickInInstance: async (_inst, opts) => {
-      if (clickError) throw clickError;
-      clicks.push(opts);
-      return { displayWidth: 1836, displayHeight: 884 };
-    },
-    sendReturnInInstance: async () => {
-      keysSent.push('Return');
-      live = makeTestFingerprint({ headerGray: live.headerGray, editorGray: emptyEditorGray() });
-    },
-    captureSessionFingerprint: async () => {
-      if (!live) throw new Error('ffmpeg capture failed');
-      return live;
-    },
-  });
-  let nextId = 1;
-  const call = async (name: string, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name, arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-  const click = () =>
-    call('woc_click', { instance_id: RUNNING_INST.id, x: 200, y: 648, display_width: 1836, display_height: 884 });
-
-  try {
-    // woc_session_header: the image is exactly the bytes the digest was computed from
-    const hdrRes = await call('woc_session_header', { instance_id: RUNNING_INST.id });
-    assert.deepEqual(hdrRes.result.content.map((c: any) => c.type), ['image', 'text']);
-    const hdr = textBlock(hdrRes);
-    assert.equal(hdr.ok, true);
-    assert.equal(hdr.header_digest, chatA.headerDigest);
-    assert.equal(hdr.header_blank, false);
-    assert.equal(hdr.header_ink_pixels, 240);
-    const decoded = decodeGrayPng(Buffer.from(hdrRes.result.content[0].data, 'base64'));
-    assert.deepEqual({ width: decoded.width, height: decoded.height }, { width: 280, height: 34 });
-    assert.ok(decoded.gray.equals(chatA.headerGray));
-    assert.equal(computeHeaderDigest(decoded.gray, decoded.width, decoded.height), hdr.header_digest);
-    // Read-only: works without consuming the write rate limit and is refused cleanly on a stopped instance
-    assert.equal(textBlock(await call('woc_session_header', { instance_id: STOPPED_INST.id })).error, 'instance_stopped');
-    assert.ok(!srv.logs.join('\n').includes(hdr.header_digest));
-
-    // The chat list reordered and a different chat is open now (the B3 failure): nothing is pasted
-    live = makeTestFingerprint({ headerGray: chatBHeader });
-    const wrongChat = await call('woc_draft_reply', {
-      instance_id: RUNNING_INST.id,
-      text: 'for chat A only',
-      expected_header_digest: hdr.header_digest,
-    });
-    const wrongChatBody = textBlock(wrongChat);
-    assert.equal(wrongChatBody.error, 'session_header_mismatch');
-    assert.equal(wrongChatBody.expected_header_digest, chatA.headerDigest);
-    assert.equal(wrongChatBody.actual_header_digest, live.headerDigest);
-    assert.equal(wrongChatBody.input_may_have_residual_draft, false);
-    assert.equal(wrongChatBody.draft_id, undefined);
-    assert.equal(typed.length, 0); // NOT pasted into the wrong chat
-    assert.ok(decodeGrayPng(Buffer.from(wrongChat.result.content.find((c: any) => c.type === 'image').data, 'base64')).gray.equals(chatBHeader));
-    const badDigest = await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'x', expected_header_digest: 'not-a-digest' });
-    assert.equal(badDigest.result.isError, true);
-    assert.equal(typed.length, 0);
-
-    // Back on chat A: the pinned draft goes through, and a second draft retires the first draft_id
-    live = chatA;
-    const d1 = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'first', expected_header_digest: hdr.header_digest }));
-    assert.equal(d1.ok, true);
-    assert.equal(d1.invalidated_drafts, 0);
-    assert.equal(d1.fingerprint_summary.header_digest, chatA.headerDigest);
-    const d2 = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'second', expected_header_digest: hdr.header_digest }));
-    assert.equal(d2.ok, true);
-    assert.equal(d2.invalidated_drafts, 1);
-    assert.equal(textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: d1.draft_id })).error, 'draft_not_found');
-    assert.equal(keysSent.length, 0);
-    const sent = textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: d2.draft_id }));
-    assert.equal(sent.sent, true);
+    assert.equal((await call('woc_queue_resume', { blocked_job_id: first.job_id })).paused, false);
+    const sent = await waitForJob(srv.url, third.job_id);
+    assert.equal(sent.state, 'sent');
     assert.equal(sent.send_verified, true);
-    assert.equal(keysSent.length, 1);
-
-    // A click that times out (outcome unknown) must still retire the pending draft
-    live = chatA;
-    const d3 = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'third' }));
-    clickError = new InputCommandError('input_timeout', 'unknown', '点击超时：容器内进程已被终止，不会延迟触发；是否已部分执行未知');
-    const timedOut = await click();
-    const timedOutBody = textBlock(timedOut);
-    assert.equal(timedOut.result.isError, true);
-    assert.equal(timedOutBody.error, 'input_timeout');
-    assert.equal(timedOutBody.dispatched, 'unknown');
-    assert.equal(timedOutBody.invalidated_drafts, 1);
-    assert.equal(textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: d3.draft_id })).error, 'draft_not_found');
-
-    // Same for an untyped failure (e.g. the docker exec connection dropped) and for a busy input lock
-    const d4 = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'fourth' }));
-    clickError = new Error('命令结果未知：连接关闭');
-    assert.equal((await click()).result.isError, true);
-    assert.equal(textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: d4.draft_id })).error, 'draft_not_found');
-    clickError = Object.assign(new Error('该实例正在处理输入，请稍后再试'), { statusCode: 409 });
-    const busy = textBlock(await click());
-    assert.equal(busy.error, 'input_busy');
-    assert.equal(busy.dispatched, 'no');
-    clickError = new InputCommandError('input_precondition_failed', 'no', 'pointer_not_at_target actual=10,10 target=200,648');
-    const notDispatched = await click();
-    assert.equal(notDispatched.result.isError, undefined);
-    assert.equal(textBlock(notDispatched).dispatched, 'no');
-    clickError = null;
-    assert.equal(clicks.length, 0);
-    assert.equal(keysSent.length, 1);
-
-    // The user switches chats while the paste is running -> no draft_id, residue flagged
-    switchChatOnPaste = true;
-    live = chatA;
-    const moved = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'moved', expected_header_digest: hdr.header_digest }));
-    assert.equal(moved.error, 'session_changed_during_draft');
-    assert.equal(moved.draft_id, undefined);
-    assert.equal(moved.input_may_have_residual_draft, true);
-    assert.ok(moved.header_check.diff_pixels > 0);
-    switchChatOnPaste = false;
-
-    // The post-paste capture fails -> draft_failed_after_paste with the residue hint instead of a bare error
-    captureThrowsAfterPaste = true;
-    live = chatA;
-    const failed = await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'capture-fails' });
-    assert.equal(failed.result.isError, true);
-    assert.equal(textBlock(failed).error, 'draft_failed_after_paste');
-    assert.equal(textBlock(failed).input_may_have_residual_draft, true);
-    captureThrowsAfterPaste = false;
-
-    // Audit lines never carry draft text or the digest
-    const logs = srv.logs.join('\n');
-    for (const secret of ['for chat A only', 'second', 'capture-fails', chatA.headerDigest]) assert.ok(!logs.includes(secret));
-    assert.ok(logs.includes('"error":"session_header_mismatch"'));
-    assert.ok(logs.includes('"error":"input_timeout"'));
+    assert.deepEqual(calls, ['clear', 'open', 'unconfirmed text', 'return', 'clear', 'open', 'remaining text', 'return']);
+    assert.equal((await call('woc_queue_status', { job_id: first.job_id })).state, 'blocked');
+    assert.ok(!srv.logs.join('\n').includes('unconfirmed text'));
   } finally {
     await srv.close();
   }
 });
 
-test('confirm holds the instance input lock across verify + Return + post-send check', async () => {
-  const baseFp = makeTestFingerprint();
-  const blinkFp = makeTestFingerprint({ editorGray: (() => { const b = Buffer.from(baseFp.editorGray); b[5] = 1; return b; })() });
-  const emptyFp = makeTestFingerprint({ editorGray: emptyEditorGray() });
-  const held = new Set<string>();
-  const events: string[] = [];
-  let queue: SessionFingerprint[] = [];
-  let duringSleep: (() => Promise<void>) | null = null;
-  const withInputLock = async <T,>(inst: Instance, op: () => Promise<T>): Promise<T> => {
-    if (held.has(inst.id)) throw Object.assign(new Error('该实例正在处理输入，请稍后再试'), { statusCode: 409 });
-    held.add(inst.id);
-    try {
-      return await op();
-    } finally {
-      held.delete(inst.id);
-    }
-  };
-
+test('queued image validates MIME, stages once and stops if a human arrives before Return', async () => {
+  const clean = makeTestFingerprint({ editorGray: emptyEditorGray() });
+  const staged = makeTestFingerprint();
+  const png = makeTestPng(1, 1);
+  let frame = clean;
+  let viewers = 0;
+  let pasted = 0;
+  let returns = 0;
   const srv = await buildMockMcpServer({
-    allowWrite: true,
-    rateLimits: { writeMaxPerWindow: 200, sendMaxPerWindow: 50, sendMinIntervalMs: 0 },
-    activeVncViewerCount: () => 0,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    withInputLock,
-    sleep: async () => {
-      const hook = duringSleep;
-      duringSleep = null;
-      if (hook) await hook();
+    ...queueDeps(testChat(async () => frame)), activeVncViewerCount: () => viewers,
+    pasteDraftImageInInstance: async (_inst, mime, content) => {
+      assert.equal(mime, 'image/png');
+      assert.deepEqual(content, png);
+      pasted++;
+      frame = staged;
+      viewers = 1;
     },
-    pasteDraftInInstance: async (inst) => {
-      events.push(`paste lock=${held.has(inst.id)}`);
-    },
-    clickInInstance: async (inst, opts) => {
-      events.push(`click ${opts.x},${opts.y} lock=${held.has(inst.id)}`);
-      return { displayWidth: 1836, displayHeight: 884 };
-    },
-    sendReturnInInstance: async (inst) => {
-      events.push(`return lock=${held.has(inst.id)}`);
-    },
-    captureSessionFingerprint: async (inst) => {
-      events.push(`capture lock=${held.has(inst.id)}`);
-      return queue.shift() ?? baseFp;
-    },
+    sendReturnInInstance: async () => { returns++; },
   });
-  let nextId = 1;
-  const call = async (name: string, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name, arguments: args } }),
-    });
-    return JSON.parse(res.body);
-  };
-
+  const args = { ...queueInstance, username: 'wxid_test', kind: 'image', image_base64: png.toString('base64') };
   try {
-    queue = [baseFp, baseFp];
-    const draft = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'locked' }));
-    assert.ok(draft.draft_id);
-    // Pre-check, paste and post-paste capture all ran inside one lock.
-    assert.deepEqual(events, ['capture lock=true', 'paste lock=true', 'capture lock=true']);
-    assert.equal(held.size, 0);
-
-    // While confirm waits between samples, another client tries to click: it is refused, nothing is dispatched.
-    events.length = 0;
-    let concurrentClick: any;
-    duringSleep = async () => {
-      concurrentClick = textBlock(
-        await call('woc_click', { instance_id: RUNNING_INST.id, x: 200, y: 444, display_width: 1836, display_height: 884 }),
-      );
-    };
-    queue = [blinkFp, baseFp, emptyFp, emptyFp, emptyFp];
-    const confirmed = textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: draft.draft_id }));
-    assert.equal(concurrentClick.error, 'input_busy');
-    assert.equal(concurrentClick.dispatched, 'no');
-    assert.equal(confirmed.sent, true);
-    assert.equal(confirmed.send_verified, true);
-    assert.equal(confirmed.samples_taken, 2);
-    assert.deepEqual(events, [
-      'capture lock=true',
-      'capture lock=true',
-      'return lock=true',
-      'capture lock=true',
-      'capture lock=true',
-      'capture lock=true',
-    ]);
-    assert.equal(held.size, 0);
-
-    // A confirm that arrives while the lock is taken presses nothing and reports input_busy
-    queue = [baseFp, baseFp];
-    const draft2 = textBlock(await call('woc_draft_reply', { instance_id: RUNNING_INST.id, text: 'busy' }));
-    events.length = 0;
-    held.add(RUNNING_INST.id);
-    const busyConfirm = textBlock(await call('woc_confirm_send', { instance_id: RUNNING_INST.id, draft_id: draft2.draft_id }));
-    held.delete(RUNNING_INST.id);
-    assert.equal(busyConfirm.error, 'input_busy');
-    assert.equal(busyConfirm.sent, false);
-    assert.equal(busyConfirm.input_may_have_residual_draft, true);
-    assert.deepEqual(events, []);
+    const invalid = await mcpCall(srv.url, 'woc_queue_send', { ...args, mime_type: 'image/jpeg' });
+    assert.match(invalid.error, /signature/);
+    const image = await mcpCall(srv.url, 'woc_queue_send', { ...args, mime_type: 'image/png' });
+    const blocked = await waitForJob(srv.url, image.job_id);
+    assert.equal(blocked.state, 'blocked');
+    assert.equal(blocked.error, 'human_in_control');
+    assert.equal(blocked.dispatched, 'no');
+    assert.equal(pasted, 1);
+    assert.equal(returns, 0);
   } finally {
     await srv.close();
   }
@@ -1935,8 +1303,8 @@ test('MCP_EDITOR_MAX_DIFF_PIXELS parsing accepts only a bounded non-negative int
   for (const bad of ['-1', '4.5', 'abc', '1e3', '100001', '9999999']) assert.equal(parseEditorMaxDiffEnv(bad), 'invalid');
 });
 
-test('real panel boot: MCP_ALLOW_WRITE=1 exposes 15 tools including woc_session_header, woc_draft_image, woc_confirm_send and woc_discard_draft', { timeout: 20000 }, async () => {
-  await withBootedPanel({ MCP_AUTH_TOKEN: TEST_TOKEN, MCP_ALLOW_WRITE: '1' }, async (url) => {
+test('real panel boot: queue requires DB access and OCR; legacy write tools are gone', { timeout: 20000 }, async () => {
+  await withBootedPanel({ MCP_AUTH_TOKEN: TEST_TOKEN, MCP_ALLOW_WRITE: '1', MCP_ALLOW_DB_READ: undefined, MCP_CHAT_OCR_URL: undefined }, async (url) => {
     const listRes = await rawHttp(`${url}/mcp`, {
       method: 'POST',
       headers: MCP_HEADERS,
@@ -1944,19 +1312,15 @@ test('real panel boot: MCP_ALLOW_WRITE=1 exposes 15 tools including woc_session_
     });
     assert.equal(listRes.status, 200);
     assert.equal(listRes.headers['cache-control'], 'no-store, max-age=0');
-    const tools = JSON.parse(listRes.body).result.tools;
-    assert.equal(tools.length, 19);
-    const confirmTool = tools.find((t: any) => t.name === 'woc_confirm_send');
-    const discardTool = tools.find((t: any) => t.name === 'woc_discard_draft');
-    const draftImageTool = tools.find((t: any) => t.name === 'woc_draft_image');
-    const headerTool = tools.find((t: any) => t.name === 'woc_session_header');
-    assert.ok(confirmTool);
-    assert.ok(discardTool);
-    assert.ok(draftImageTool);
-    assert.equal(headerTool.annotations?.readOnlyHint, true);
-    assert.equal(draftImageTool.annotations?.destructiveHint, false);
-    assert.equal(confirmTool.annotations?.destructiveHint, true);
-    assert.equal(discardTool.annotations?.idempotentHint, true);
+    const { result: { tools } } = JSON.parse(listRes.body) as { result: { tools: { name: string }[] } };
+    const names = tools.map((tool) => tool.name);
+    assert.ok(names.includes('woc_click'));
+    assert.ok(!names.includes('woc_queue_send'));
+    for (const name of ['woc_open_chat_status', 'woc_session_header', 'woc_draft_reply', 'woc_draft_image', 'woc_confirm_send',
+      'woc_discard_draft', 'woc_send_message', 'woc_send_image', 'woc_send_video']) {
+      assert.ok(!names.includes(name), name);
+      assert.equal((await mcpCall(url, name, {})).error, 'unknown_tool');
+    }
   });
 });
 
@@ -2021,7 +1385,7 @@ test('chat tools refuse non-WeChat instances with unsupported_app; click/scroll 
   const BROWSER_INST: Instance = { ...RUNNING_INST, id: 'c0ffee1234', name: 'Browser', appType: 'chromium', containerName: 'woc-wx-c0ffee1234' };
   const dispatched: string[] = [];
   const srv = await buildMockMcpServer({
-    allowWrite: true,
+    ...queueDeps(testChat(async () => makeTestFingerprint())),
     listInstances: () => [BROWSER_INST],
     findInstance: (id) => (id === BROWSER_INST.id ? BROWSER_INST : undefined),
     instanceRuntime: async () => 'running',
@@ -2030,10 +1394,6 @@ test('chat tools refuse non-WeChat instances with unsupported_app; click/scroll 
     wechatWindowInfo: async () => ({ display: ':1', displayWidth: 1280, displayHeight: 720, wechatWindow: null }),
     clickInInstance: async () => { dispatched.push('click'); return { displayWidth: 1280, displayHeight: 720 }; },
     scrollInInstance: async () => { dispatched.push('scroll'); return { displayWidth: 1280, displayHeight: 720 }; },
-    pasteDraftInInstance: async () => { dispatched.push('paste'); },
-    clearInputInInstance: async () => { dispatched.push('clear'); },
-    sendReturnInInstance: async () => { dispatched.push('return'); },
-    captureSessionFingerprint: async () => { dispatched.push('capture'); return makeTestFingerprint(); },
   });
   let nextId = 1;
   const call = async (name: string, args: Record<string, unknown>) =>
@@ -2044,10 +1404,10 @@ test('chat tools refuse non-WeChat instances with unsupported_app; click/scroll 
     })).body));
   try {
     for (const [name, args] of [
-      ['woc_session_header', {}],
-      ['woc_draft_reply', { text: 'hello' }],
-      ['woc_draft_image', { image_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1kAAAAASUVORK5CYII=', mime_type: 'image/png' }],
-      ['woc_discard_draft', {}],
+      ['woc_open_chat', { username: 'wxid_test' }],
+      ['woc_queue_send', { username: 'wxid_test', kind: 'text', text: 'hello' }],
+      ['woc_queue_status', {}],
+      ['woc_prepare_file', { path: '/config/Desktop/clip.mp4' }],
     ] as const) {
       const res = await call(name, { instance_id: BROWSER_INST.id, ...args });
       assert.equal(res.error, 'unsupported_app', name);
@@ -2064,107 +1424,6 @@ test('chat tools refuse non-WeChat instances with unsupported_app; click/scroll 
   }
 });
 
-test('woc_draft_image: validates signature, pins header, pastes under lock, confirms send, never logs base64', async () => {
-  const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1kAAAAASUVORK5CYII=';
-  const logs: string[] = [];
-  let pasted = 0;
-  let returns = 0;
-  let editorHasImage = false;
-
-  const baseHeader = Buffer.alloc(280 * 34, 240);
-  for (let y = 10; y < 30; y++) baseHeader.fill(40, y * 280 + 10, y * 280 + 90);
-  const emptyEditor = Buffer.alloc(1481 * 82, 240);
-  const imageEditor = Buffer.alloc(1481 * 82, 240);
-  for (let y = 10; y < 70; y++) imageEditor.fill(80, y * 1481 + 20, y * 1481 + 80);
-
-  const fpOf = (): SessionFingerprint => {
-    const editorGray = Buffer.from(editorHasImage ? imageEditor : emptyEditor);
-    const headerGray = Buffer.from(baseHeader);
-    return {
-      digest: 'img-fp-digest-0001',
-      headerDigest: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
-      headerInkPixels: countHeaderInkPixels(headerGray).inkPixels,
-      displayWidth: 1836,
-      displayHeight: 884,
-      wechatWindow: { id: '10485776', x: 0, y: 0, width: 1836, height: 884, title: '微信' },
-      headerRegion: { x: 323, y: 44, width: 280, height: 34 },
-      editorRegion: { x: 355, y: 742, width: 1481, height: 82 },
-      headerGray,
-      editorGray,
-    };
-  };
-
-  const srv = await buildMockMcpServer({
-    allowWrite: true,
-    activeVncViewerCount: () => 0,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    sleep: async () => {},
-    pasteDraftImageInInstance: async () => {
-      pasted++;
-      editorHasImage = true;
-    },
-    sendReturnInInstance: async () => {
-      returns++;
-      editorHasImage = false;
-    },
-    captureSessionFingerprint: async () => fpOf(),
-    log: (line) => logs.push(line),
-  });
-  const call = async (id: number, name: string, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-
-  try {
-    const badSig = await call(1, 'woc_draft_image', {
-      instance_id: RUNNING_INST.id,
-      image_base64: Buffer.from('not-a-png').toString('base64'),
-      mime_type: 'image/png',
-    });
-    assert.equal(badSig.result.isError, true);
-    assert.equal(pasted, 0);
-
-    const wrongHdr = await call(2, 'woc_draft_image', {
-      instance_id: RUNNING_INST.id,
-      image_base64: PNG_1X1_B64,
-      mime_type: 'image/png',
-      expected_header_digest: '0'.repeat(32),
-    });
-    assert.equal(JSON.parse(wrongHdr.result.content[0].text).error, 'session_header_mismatch');
-    assert.equal(pasted, 0);
-
-    const hdr = JSON.parse((await call(3, 'woc_session_header', { instance_id: RUNNING_INST.id })).result.content[1].text);
-    const drafted = await call(4, 'woc_draft_image', {
-      instance_id: RUNNING_INST.id,
-      image_base64: PNG_1X1_B64,
-      mime_type: 'image/png',
-      expected_header_digest: hdr.header_digest,
-    });
-    const draftPayload = JSON.parse(drafted.result.content[1].text);
-    assert.equal(draftPayload.ok, true);
-    assert.equal(draftPayload.mime_type, 'image/png');
-    assert.equal(pasted, 1);
-
-    const confirmed = await call(5, 'woc_confirm_send', {
-      instance_id: RUNNING_INST.id,
-      draft_id: draftPayload.draft_id,
-    });
-    const confirmPayload = JSON.parse(confirmed.result.content[0].text);
-    assert.equal(confirmPayload.ok, true);
-    assert.equal(confirmPayload.sent, true);
-    assert.equal(confirmPayload.send_verified, true);
-    assert.equal(returns, 1);
-
-    assert.ok(logs.every((l) => !l.includes(PNG_1X1_B64.slice(0, 16))));
-  } finally {
-    await srv.close();
-  }
-});
 
 test('woc_read_clipboard_image: returns full PNG image, handles stopped instance and empty clipboard', async () => {
   const png = makeTestPng(320, 240);
@@ -2383,345 +1642,6 @@ test('woc_list_videos and woc_inspect_video: keyframes, thumbnail fallback, WeCh
   }
 });
 
-// ---------- Auto-send (MCP_ALLOW_AUTO_SEND): one call pastes and presses Return ----------
-
-test('woc_send_message is hidden unless BOTH MCP_ALLOW_WRITE=1 and MCP_ALLOW_AUTO_SEND=1', async () => {
-  const cases: Array<[boolean, boolean, boolean]> = [
-    [true, false, false],
-    [false, true, false],
-    [true, true, true],
-  ];
-  for (const [allowWrite, allowAutoSend, visible] of cases) {
-    const srv = await buildMockMcpServer({ allowWrite, allowAutoSend });
-    try {
-      const rpc = async (id: number, method: string, params?: Record<string, unknown>) => {
-        const res = await rawHttp(`${srv.url}/mcp`, {
-          method: 'POST',
-          headers: MCP_HEADERS,
-          body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
-        });
-        assert.equal(res.status, 200);
-        return JSON.parse(res.body);
-      };
-
-      const list = await rpc(1, 'tools/list');
-      const names = list.result.tools.map((t: any) => t.name);
-      for (const name of ['woc_send_message', 'woc_send_image', 'woc_send_video']) {
-        assert.equal(names.includes(name), visible, `${name} visible=${visible} allowWrite=${allowWrite} allowAutoSend=${allowAutoSend}`);
-      }
-      if (visible) {
-        const textTool = list.result.tools.find((t: any) => t.name === 'woc_send_message');
-        assert.equal(textTool.annotations.readOnlyHint, false);
-        assert.equal(textTool.annotations.destructiveHint, true);
-        assert.deepEqual(textTool.inputSchema.required, ['instance_id', 'text', 'expected_header_digest']);
-        const imageTool = list.result.tools.find((t: any) => t.name === 'woc_send_image');
-        assert.equal(imageTool.annotations.readOnlyHint, false);
-        assert.equal(imageTool.annotations.destructiveHint, true);
-        assert.deepEqual(imageTool.inputSchema.required, ['instance_id', 'image_base64', 'mime_type', 'expected_header_digest']);
-        const videoTool = list.result.tools.find((t: any) => t.name === 'woc_send_video');
-        assert.equal(videoTool.annotations.readOnlyHint, false);
-        assert.equal(videoTool.annotations.destructiveHint, true);
-        assert.deepEqual(videoTool.inputSchema.required, ['instance_id', 'expected_header_digest']);
-        assert.deepEqual(videoTool.inputSchema.properties.mechanism.enum, ['drag', 'dialog', 'clipboard']);
-      } else {
-        const unknownText = await rpc(2, 'tools/call', {
-          name: 'woc_send_message',
-          arguments: { instance_id: RUNNING_INST.id, text: 'hi', expected_header_digest: '0'.repeat(32) },
-        });
-        assert.equal(JSON.parse(unknownText.result.content[0].text).error, 'unknown_tool');
-        const unknownImage = await rpc(3, 'tools/call', {
-          name: 'woc_send_image',
-          arguments: { instance_id: RUNNING_INST.id, image_base64: makeTestPng(8, 8).toString('base64'), mime_type: 'image/png', expected_header_digest: '0'.repeat(32) },
-        });
-        assert.equal(JSON.parse(unknownImage.result.content[0].text).error, 'unknown_tool');
-        const unknownVideo = await rpc(4, 'tools/call', {
-          name: 'woc_send_video',
-          arguments: { instance_id: RUNNING_INST.id, path: '/config/Desktop/a.mp4', expected_header_digest: '0'.repeat(32) },
-        });
-        assert.equal(JSON.parse(unknownVideo.result.content[0].text).error, 'unknown_tool');
-      }
-    } finally {
-      await srv.close();
-    }
-  }
-});
-
-test('woc_send_message: pinned header, paste + single Return + post-send check, guards and rate limit', async () => {
-  let fakeNow = 1_700_000_000_000;
-  let viewers = 0;
-  let liveFingerprint = makeTestFingerprint();
-  const typed: string[] = [];
-  const keysSent: string[] = [];
-  let sendCalls = 0;
-  const headerSize = liveFingerprint.headerGray.length;
-
-  const srv = await buildMockMcpServer({
-    allowWrite: true,
-    allowAutoSend: true,
-    now: () => fakeNow,
-    rateLimits: {
-      writeWindowMs: 60_000,
-      writeMaxPerWindow: 40,
-      sendWindowMs: 60_000,
-      sendMaxPerWindow: 3,
-      sendMinIntervalMs: 0,
-    },
-    activeVncViewerCount: () => viewers,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    pasteDraftInInstance: async (_inst, text) => {
-      typed.push(text);
-      // Pasting fills the editor while the chat header stays the same.
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray });
-    },
-    sendReturnInInstance: async (_inst, windowId, opts) => {
-      keysSent.push('Return');
-      sendCalls++;
-      assert.equal(windowId, '10485776');
-      assert.equal(opts?.focusCheck, true);
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray, editorGray: emptyEditorGray() });
-    },
-    sleep: async () => {},
-    captureSessionFingerprint: async () => liveFingerprint,
-  });
-
-  const call = async (id: number, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_message', arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-
-  try {
-    // 1. Happy path: digest matches, text is pasted, one Return is pressed, editor empties afterwards.
-    const digest = liveFingerprint.headerDigest;
-    const ok1 = await call(1, { instance_id: RUNNING_INST.id, text: 'meeting at 3pm', expected_header_digest: digest });
-    const okPayload = JSON.parse(ok1.result.content[0].text);
-    assert.equal(okPayload.ok, true);
-    assert.equal(okPayload.sent, true);
-    assert.equal(okPayload.send_verified, true);
-    assert.deepEqual(typed, ['meeting at 3pm']);
-    assert.deepEqual(keysSent, ['Return']);
-
-    // 2. Header mismatch: another chat is open; nothing is pasted and Return is not pressed.
-    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(headerSize, 237, 1000, 240, 25) });
-    const mismatch = await call(2, { instance_id: RUNNING_INST.id, text: 'should not be typed', expected_header_digest: digest });
-    const mismatchPayload = JSON.parse(mismatch.result.content[0].text);
-    assert.equal(mismatchPayload.error, 'session_header_mismatch');
-    assert.deepEqual(typed, ['meeting at 3pm']);
-    assert.deepEqual(keysSent, ['Return']);
-
-    // 3. human_in_control aborts before pasting (and before the rate limiter is touched).
-    liveFingerprint = makeTestFingerprint();
-    viewers = 1;
-    const human = await call(3, { instance_id: RUNNING_INST.id, text: 'nope', expected_header_digest: liveFingerprint.headerDigest });
-    assert.equal(JSON.parse(human.result.content[0].text).error, 'human_in_control');
-    assert.equal(typed.length, 1);
-    assert.equal(sendCalls, 1);
-    viewers = 0;
-
-    // 4. Second send succeeds; the third attempt (including the rejected one) hits the send rate limit.
-    const digest2 = liveFingerprint.headerDigest;
-    const ok2 = await call(4, { instance_id: RUNNING_INST.id, text: 'second', expected_header_digest: digest2 });
-    assert.equal(JSON.parse(ok2.result.content[0].text).ok, true);
-    const limited = await call(5, { instance_id: RUNNING_INST.id, text: 'third', expected_header_digest: digest2 });
-    const limitedPayload = JSON.parse(limited.result.content[0].text);
-    assert.equal(limitedPayload.error, 'rate_limited');
-    assert.equal(limitedPayload.limit_scope, 'confirm_send');
-    assert.equal(sendCalls, 2);
-
-    // 5. Audit lines exist for each attempt but never contain the message text.
-    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]'));
-    assert.ok(auditLines.some((l) => l.includes('"tool":"woc_send_message"') && l.includes('"result":"ok"')));
-    assert.ok(auditLines.every((l) => !l.includes('meeting at 3pm') && !l.includes('should not be typed')));
-  } finally {
-    await srv.close();
-  }
-});
-
-test('woc_send_image auto-sends one pasted image under the pinned chat', async () => {
-  let liveFingerprint = makeTestFingerprint();
-  const pasted: Array<{ mime: string; bytes: number }> = [];
-  const keysSent: string[] = [];
-  const png = makeTestPng(8, 8);
-  const headerSize = liveFingerprint.headerGray.length;
-
-  const srv = await buildMockMcpServer({
-    allowWrite: true,
-    allowAutoSend: true,
-    now: () => 1_700_000_000_000,
-    rateLimits: { sendMaxPerWindow: 5, sendMinIntervalMs: 0 },
-    activeVncViewerCount: () => 0,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    pasteDraftImageInInstance: async (_inst, mime, buf) => {
-      pasted.push({ mime, bytes: buf.length });
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray });
-    },
-    sendReturnInInstance: async () => {
-      keysSent.push('Return');
-      liveFingerprint = makeTestFingerprint({ headerGray: liveFingerprint.headerGray, editorGray: emptyEditorGray() });
-    },
-    sleep: async () => {},
-    captureSessionFingerprint: async () => liveFingerprint,
-  });
-
-  const call = async (id: number, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_image', arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-
-  try {
-    const digest = liveFingerprint.headerDigest;
-
-    // 1. Happy path: image pasted and one Return pressed.
-    const okRes = await call(1, { instance_id: RUNNING_INST.id, image_base64: png.toString('base64'), mime_type: 'image/png', expected_header_digest: digest });
-    const okPayload = JSON.parse(okRes.result.content[0].text);
-    assert.equal(okPayload.ok, true);
-    assert.equal(okPayload.sent, true);
-    assert.equal(okPayload.send_verified, true);
-    assert.deepEqual(pasted, [{ mime: 'image/png', bytes: png.length }]);
-    assert.deepEqual(keysSent, ['Return']);
-
-    // 2. Header mismatch: nothing is pasted.
-    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(headerSize, 237, 1000, 240, 25) });
-    const mismatch = await call(2, { instance_id: RUNNING_INST.id, image_base64: png.toString('base64'), mime_type: 'image/png', expected_header_digest: digest });
-    assert.equal(JSON.parse(mismatch.result.content[0].text).error, 'session_header_mismatch');
-    assert.equal(pasted.length, 1);
-
-    // 3. Signature mismatch is rejected before anything reaches the instance.
-    liveFingerprint = makeTestFingerprint();
-    const badSig = await call(3, {
-      instance_id: RUNNING_INST.id,
-      image_base64: Buffer.from('this is not a png').toString('base64'),
-      mime_type: 'image/png',
-      expected_header_digest: liveFingerprint.headerDigest,
-    });
-    assert.equal(badSig.result.isError, true);
-    assert.match(JSON.parse(badSig.result.content[0].text).error, /invalid_argument/);
-    assert.equal(pasted.length, 1);
-    assert.equal(keysSent.length, 1);
-
-    // 4. Audit records image byte length, never the base64 payload.
-    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]'));
-    assert.ok(auditLines.some((l) => l.includes('"tool":"woc_send_image"') && l.includes('"result":"ok"')));
-    assert.ok(auditLines.every((l) => !l.includes(png.toString('base64'))));
-  } finally {
-    await srv.close();
-  }
-});
-
-test('woc_send_video: mechanism switch, header pin, human guard, dispatch-only semantics', async () => {
-  let viewers = 0;
-  let liveFingerprint = makeTestFingerprint();
-  const dispatched: VideoSendOptions[] = [];
-  let failWith: Error | null = null;
-
-  const srv = await buildMockMcpServer({
-    allowWrite: true,
-    allowAutoSend: true,
-    now: () => 1_700_000_000_000,
-    rateLimits: { sendMaxPerWindow: 10, sendMinIntervalMs: 0 },
-    activeVncViewerCount: () => viewers,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    captureSessionFingerprint: async () => liveFingerprint,
-    sendVideoInInstance: async (_inst, opts) => {
-      if (failWith) throw failWith;
-      dispatched.push(opts);
-      return { mechanism: opts.mechanism, stage: `${opts.mechanism}_dispatched`, sizeBytes: 12345, resolvedPath: opts.path };
-    },
-  });
-
-  const call = async (id: number, args: Record<string, unknown>) => {
-    const res = await rawHttp(`${srv.url}/mcp`, {
-      method: 'POST',
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_send_video', arguments: args } }),
-    });
-    assert.equal(res.status, 200);
-    return JSON.parse(res.body);
-  };
-
-  try {
-    const digest = liveFingerprint.headerDigest;
-
-    // 1. drag (default) -> dispatched, never sent=true.
-    const drag = await call(1, { instance_id: RUNNING_INST.id, path: '/config/Desktop/clip.mp4', expected_header_digest: digest });
-    const dragPayload = JSON.parse(drag.result.content.find((c: any) => c.type === 'text').text);
-    assert.equal(dragPayload.ok, true);
-    assert.equal(dragPayload.dispatched, true);
-    assert.equal(dragPayload.send_verified, false);
-    assert.equal(dragPayload.sent, undefined);
-    assert.equal(dispatched.length, 1);
-    assert.equal(dispatched[0].mechanism, 'drag');
-    assert.equal(dispatched[0].winId, '10485776');
-    assert.equal(dispatched[0].display, ':1');
-    assert.deepEqual(dispatched[0].allowedRoots, ['/config/Desktop', '/config/.woc-mcp']);
-    assert.ok(dispatched[0].dropX > 0 && dispatched[0].dropX < 1836);
-    assert.ok(dispatched[0].dropY > 0 && dispatched[0].dropY < 884);
-    assert.ok(drag.result.content.some((c: any) => c.type === 'image'));
-
-    // 2. dialog mechanism is forwarded with explicit attach point.
-    const dialog = await call(2, {
-      instance_id: RUNNING_INST.id,
-      path: '/config/Desktop/other.mov',
-      expected_header_digest: digest,
-      mechanism: 'dialog',
-      attach_x: 400,
-      attach_y: 840,
-    });
-    assert.equal(JSON.parse(dialog.result.content.find((c: any) => c.type === 'text').text).ok, true);
-    assert.equal(dispatched[1].mechanism, 'dialog');
-    assert.equal(dispatched[1].attachX, 400);
-    assert.equal(dispatched[1].attachY, 840);
-
-    // 3. clipboard mechanism.
-    const clip = await call(3, { instance_id: RUNNING_INST.id, path: '/config/Desktop/c.mp4', expected_header_digest: digest, mechanism: 'clipboard' });
-    assert.equal(JSON.parse(clip.result.content.find((c: any) => c.type === 'text').text).ok, true);
-    assert.equal(dispatched[2].mechanism, 'clipboard');
-
-    // 4. Header mismatch: no dispatch.
-    liveFingerprint = makeTestFingerprint({ headerGray: makeGrayBitmap(liveFingerprint.headerGray.length, 237, 1000, 240, 25) });
-    const mismatch = await call(4, { instance_id: RUNNING_INST.id, path: '/config/Desktop/x.mp4', expected_header_digest: digest });
-    assert.equal(JSON.parse(mismatch.result.content[0].text).error, 'session_header_mismatch');
-    assert.equal(dispatched.length, 3);
-
-    // 5. human_in_control: no dispatch.
-    liveFingerprint = makeTestFingerprint();
-    viewers = 1;
-    const human = await call(5, { instance_id: RUNNING_INST.id, path: '/config/Desktop/x.mp4', expected_header_digest: liveFingerprint.headerDigest });
-    assert.equal(JSON.parse(human.result.content[0].text).error, 'human_in_control');
-    assert.equal(dispatched.length, 3);
-    viewers = 0;
-
-    // 6. VideoSendError maps to a stable error code and no retry.
-    failWith = new VideoSendError('video_path_not_allowed', 'no', 'path_not_allowed');
-    const blocked = await call(6, { instance_id: RUNNING_INST.id, path: '/etc/passwd', expected_header_digest: liveFingerprint.headerDigest });
-    const blockedPayload = JSON.parse(blocked.result.content[0].text);
-    assert.equal(blockedPayload.error, 'video_path_not_allowed');
-    assert.equal(blockedPayload.dispatched, 'no');
-    assert.equal(blocked.result.isError, undefined);
-    failWith = null;
-
-    // 7. Invalid mechanism / missing digest are rejected before guards.
-    const badMech = await call(7, { instance_id: RUNNING_INST.id, path: '/config/Desktop/a.mp4', expected_header_digest: liveFingerprint.headerDigest, mechanism: 'carrier-pigeon' });
-    assert.equal(badMech.result.isError, true);
-    assert.match(JSON.parse(badMech.result.content[0].text).error, /invalid_argument/);
-
-    // 8. Audit records the tool and byte size, never the file path.
-    const auditLines = srv.logs.filter((l) => l.startsWith('[mcp-audit]') && l.includes('woc_send_video'));
-    assert.ok(auditLines.some((l) => l.includes('"result":"ok"')));
-    assert.ok(auditLines.every((l) => !l.includes('/config/Desktop/')));
-  } finally {
-    await srv.close();
-  }
-});
 
 test('media URL guard rejects private/link-local targets', () => {
   assert.equal(isBlockedAddress('127.0.0.1', false), true);
@@ -2737,13 +1657,11 @@ test('media URL guard rejects private/link-local targets', () => {
 
 test('woc_prepare_file + file_token: path source, single-use token, URL guard', async () => {
   const dispatched: VideoSendOptions[] = [];
+  const empty = makeTestFingerprint({ editorGray: emptyEditorGray() });
+  let frame = empty;
+  let returns = 0;
   const srv = await buildMockMcpServer({
-    allowWrite: true,
-    allowAutoSend: true,
-    rateLimits: { sendMaxPerWindow: 10, sendMinIntervalMs: 0 },
-    activeVncViewerCount: () => 0,
-    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
-    captureSessionFingerprint: async () => makeTestFingerprint(),
+    ...queueDeps(testChat(async () => frame)),
     probeFileInInstance: async (_inst, opts) => ({
       resolvedPath: opts.path,
       name: 'clip.mp4',
@@ -2753,10 +1671,11 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
       format: 'mov,mp4,m4a,3gp,3g2,mj2',
       durationSec: 3,
     }),
-    sendVideoInInstance: async (_inst, opts) => {
+    stageVideoInInstance: async (_inst, opts) => {
       dispatched.push(opts);
-      return { mechanism: opts.mechanism, stage: 'drag_dispatched', sizeBytes: 4321, resolvedPath: opts.path };
+      frame = makeTestFingerprint();
     },
+    sendReturnInInstance: async () => { returns++; frame = empty; },
   });
 
   const call = async (id: number, name: string, args: Record<string, unknown>) => {
@@ -2770,8 +1689,6 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
   };
 
   try {
-    const digest = makeTestFingerprint().headerDigest;
-
     // 1. Prepare a path source.
     const prep = await call(1, 'woc_prepare_file', { instance_id: RUNNING_INST.id, path: '/config/Desktop/clip.mp4' });
     const prepPayload = JSON.parse(prep.result.content.find((c: any) => c.type === 'text').text);
@@ -2780,24 +1697,20 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
     assert.equal(prepPayload.name, 'clip.mp4');
     assert.equal(prepPayload.size_bytes, 4321);
 
-    // 2. Send with the token; the token is consumed exactly once.
-    const send1 = await call(2, 'woc_send_video', {
-      instance_id: RUNNING_INST.id,
-      file_token: prepPayload.file_token,
-      expected_header_digest: digest,
-      mechanism: 'drag',
-    });
-    assert.equal(JSON.parse(send1.result.content.find((c: any) => c.type === 'text').text).dispatched, true);
+    const args = { ...queueInstance, username: 'wxid_test', kind: 'video', file_token: prepPayload.file_token };
+    const first = await mcpCall(srv.url, 'woc_queue_send', { ...args, request_id: 'retry-key' });
+    const duplicate = await mcpCall(srv.url, 'woc_queue_send', { ...args, request_id: 'retry-key' });
+    assert.equal(duplicate.job_id, first.job_id);
+    assert.equal(duplicate.duplicate, true);
+    assert.equal((await mcpCall(srv.url, 'woc_queue_send', { ...args, username: 'different', request_id: 'retry-key' })).error, 'request_id_conflict');
+    const status = await waitForJob(srv.url, first.job_id);
+    assert.equal(status.state, 'dispatched');
+    assert.equal(status.send_verified, false);
     assert.equal(dispatched.length, 1);
     assert.equal(dispatched[0].path, '/config/Desktop/clip.mp4');
-
-    const send2 = await call(3, 'woc_send_video', {
-      instance_id: RUNNING_INST.id,
-      file_token: prepPayload.file_token,
-      expected_header_digest: digest,
-    });
-    assert.equal(JSON.parse(send2.result.content[0].text).error, 'file_token_not_found');
-    assert.equal(dispatched.length, 1);
+    assert.equal(returns, 1);
+    assert.equal((await mcpCall(srv.url, 'woc_queue_send', args)).error, 'file_token_not_found');
+    assert.match((await mcpCall(srv.url, 'woc_queue_send', { ...args, mechanism: 'dialog' })).error, /invalid_argument/);
 
     // 3. url + path together is rejected before any download.
     const both = await call(4, 'woc_prepare_file', {
@@ -2812,16 +1725,12 @@ test('woc_prepare_file + file_token: path source, single-use token, URL guard', 
     const blocked = await call(5, 'woc_prepare_file', { instance_id: RUNNING_INST.id, url: 'http://127.0.0.1:9/v.mp4' });
     assert.equal(JSON.parse(blocked.result.content[0].text).error, 'url_blocked_address');
 
-    // 5. A generic file token is rejected by woc_send_video (reserved for a future file sender).
+    // Generic file tokens cannot be queued as video.
     const prepTxt = await call(6, 'woc_prepare_file', { instance_id: RUNNING_INST.id, path: '/config/Desktop/notes.txt' });
     const txtPayload = JSON.parse(prepTxt.result.content.find((c: any) => c.type === 'text').text);
     assert.equal(txtPayload.kind, 'file');
-    const sendTxt = await call(7, 'woc_send_video', {
-      instance_id: RUNNING_INST.id,
-      file_token: txtPayload.file_token,
-      expected_header_digest: digest,
-    });
-    assert.equal(JSON.parse(sendTxt.result.content[0].text).error, 'unsupported_video_content');
+    const sendTxt = await mcpCall(srv.url, 'woc_queue_send', { ...args, file_token: txtPayload.file_token });
+    assert.equal(sendTxt.error, 'unsupported_video_content');
   } finally {
     await srv.close();
   }

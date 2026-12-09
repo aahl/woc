@@ -2348,7 +2348,13 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
   }
 }
 
-export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
+interface GuardedImagePaste {
+  beforePaste: () => void;
+  script: string;
+  args: string[];
+}
+
+export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false, guard?: GuardedImagePaste): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
@@ -2379,9 +2385,16 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
       '  fi',
       '  sleep 0.05',
       'done',
-      xdoKey('ctrl+v'),
+      ...(guard ? [] : [xdoKey('ctrl+v')]),
     ].join('\n');
-    await execCapture(inst, ['bash', '-c', cmd]);
+    if (guard) {
+      await execCapture(inst, ['timeout', '-k', '1', '12', 'bash', '-c', cmd]);
+      guard.beforePaste();
+      await execCapture(inst, ['timeout', '-k', '1', '5', 'bash', '-c',
+        [...X_PRELUDE, guard.script, xdoKey('ctrl+v')].join('\n'), ...guard.args]);
+    } else {
+      await execCapture(inst, ['bash', '-c', cmd]);
+    }
   });
 }
 

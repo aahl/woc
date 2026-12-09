@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter, once } from 'node:events';
@@ -9,13 +9,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import Docker from 'dockerode';
 
-const dir = mkdtempSync(join(tmpdir(), 'woc-mcp-desktop-tests-'));
+const dir = realpathSync(mkdtempSync(join(tmpdir(), 'woc-mcp-desktop-tests-')));
 process.env.PANEL_DATA = join(dir, 'accounts.json');
 after(() => rmSync(dir, { recursive: true, force: true }));
 const {
   CLICK_SCRIPT,
   SCROLL_SCRIPT,
   SEND_RETURN_SCRIPT,
+  VIDEO_STAGE_SCRIPT,
   WECHAT_FOCUS_INPUT,
   FINGERPRINT_FILTER_GRAPH,
   INPUT_KILL_AFTER_SEC,
@@ -58,7 +59,12 @@ case "$1" in
     cat "$XDO_ACTIVE"
     ;;
   getdisplaygeometry) echo "1836 884" ;;
-  search) [ "\${XDO_NOWINDOW:-0}" = "1" ] || echo 10485776 ;;
+  search)
+    if [ "\${XDO_NOWINDOW:-0}" != "1" ]; then
+      echo 10485776
+      [ "\${XDO_DIALOG:-0}" != "1" ] || echo 20971521
+    fi
+    ;;
   getwindowname) echo "微信" ;;
   getwindowgeometry) printf 'WINDOW=10485776\nX=0\nY=0\nWIDTH=1836\nHEIGHT=884\nSCREEN=0\n' ;;
   mousemove)
@@ -177,34 +183,23 @@ test('click/scroll refuse to click when the pointer did not reach the target (ex
   assert.equal(fake.calls().filter((c) => c.startsWith('click')).length, 0);
 });
 
-test('send-return script presses Return once only while the WeChat main window is the active window', () => {
-  const fake = makeFakeX('10 10', '10485776');
-  const ok = runScript(SEND_RETURN_SCRIPT, ['woc-send-return', '10485776', '1'], fake.env);
-  assert.equal(ok.status, 0, ok.stderr);
+const WINDOW = { id: '10485776', x: 0, y: 0, width: 1836, height: 884, title: '微信' };
+const PIN = [WINDOW.id, '0', '0', '1836', '884'];
+
+test('Return requires the pinned active window, geometry, and no extra WeChat window', () => {
+  const fake = makeFakeX();
+  const send = (pin = PIN, env = fake.env) => runScript(SEND_RETURN_SCRIPT, ['woc-send-return', ...pin], env);
   const returns = () => fake.calls().filter((c) => c.endsWith(' key Return'));
+  assert.equal(send().status, 0);
   assert.equal(returns().length, 1);
-  assert.match(returns()[0], /^keyup --delay 0 Control_L .* key Return$/); // modifiers released in the same xdotool call
-  assert.deepEqual(fake.calls().map((c) => c.split(' ')[0]), ['getactivewindow', 'keyup']);
+  assert.match(returns()[0], /^keyup --delay 0 Control_L .* key Return$/);
 
-  // A dialog / another window took focus: exit 4 and no key at all.
   fake.resetLog();
+  assert.equal(send([WINDOW.id, '0', '0', '1836', '800']).status, 4);
+  assert.equal(send(PIN, { ...fake.env, XDO_DIALOG: '1' }).status, 4);
   fake.setActive('20971521');
-  const stolen = runScript(SEND_RETURN_SCRIPT, ['woc-send-return', '10485776', '1'], fake.env);
-  assert.equal(stolen.status, 4);
-  assert.match(stolen.stderr, /focus_mismatch active=20971521 expected=10485776/);
-  assert.deepEqual(fake.calls(), ['getactivewindow']);
-
-  // No active window reported at all is also a mismatch.
-  fake.resetLog();
-  fake.setActive('');
-  assert.equal(runScript(SEND_RETURN_SCRIPT, ['woc-send-return', '10485776', '1'], fake.env).status, 4);
+  assert.equal(send().status, 4);
   assert.equal(returns().length, 0);
-
-  // MCP_CONFIRM_FOCUS_CHECK=0 escape hatch skips the query.
-  fake.resetLog();
-  assert.equal(runScript(SEND_RETURN_SCRIPT, ['woc-send-return', '10485776', '0'], fake.env).status, 0);
-  assert.equal(returns().length, 1);
-  assert.ok(!fake.calls().includes('getactivewindow'));
 });
 
 test('assertInputOk separates "nothing dispatched" from "unknown" and names the timeout', () => {
@@ -350,88 +345,71 @@ test('MCP input lock is non-reentrant, rejects instead of queueing, and is relea
   assert.equal(await withInstanceInputLock(INST, async () => 'free again'), 'free again');
 });
 
-test('sendReturn / draft paste / clear: command shape, focus_mismatch, WeChat-only', async (t) => {
-  const cmds = mockDocker(t, [
-    { exit: 0 },
-    { exit: 4, stderr: 'focus_mismatch active=20971521 expected=10485776\n' },
-    { exit: 0 },
-    { exit: 3, stderr: '未找到微信聊天窗口：请确认微信已登录、主窗口未最小化\n' },
-    { exit: 0 },
-    { exit: 0 },
-  ]);
+test('queued input exec keeps the pinned window and preserves definite focus refusals', async (t) => {
+  const cmds = mockDocker(t, [{ exit: 0 }, { exit: 4 }, { exit: 0 }, { exit: 0 }]);
+  await sendReturnInInstance(INST, WINDOW);
+  assert.deepEqual(cmds[0], ['timeout', '-k', '1', '5', 'bash', '-c', SEND_RETURN_SCRIPT, 'woc-send-return', ...PIN]);
+  await assert.rejects(sendReturnInInstance(INST, WINDOW),
+    (e: unknown) => e instanceof InputCommandError && e.code === 'focus_mismatch' && e.dispatched === 'no');
+  await assert.rejects(sendReturnInInstance(INST, { ...WINDOW, id: '0x1; rm -rf /' }),
+    (e: unknown) => e instanceof InputCommandError && e.dispatched === 'no');
+  await clearInputInInstance(INST, WINDOW);
+  assert.deepEqual(cmds[2], ['timeout', '-k', '1', String(INPUT_KILL_AFTER_SEC), 'bash', '-c', CLEAR_INPUT_SCRIPT, 'woc-clear-input', ...PIN]);
+  await pasteDraftInInstance(INST, '你好 `$(id)`', WINDOW, () => false);
+  assert.deepEqual(cmds[3], ['timeout', '-k', '1', String(DRAFT_PASTE_KILL_AFTER_SEC), 'bash', '-c', DRAFT_PASTE_SCRIPT,
+    'woc-draft', Buffer.from('你好 `$(id)`', 'utf8').toString('base64'), ...PIN]);
 
-  await sendReturnInInstance(INST, '10485776');
-  assert.deepEqual(cmds[0], ['timeout', '-k', '1', '5', 'bash', '-c', SEND_RETURN_SCRIPT, 'woc-send-return', '10485776', '1']);
-  await assert.rejects(
-    sendReturnInInstance(INST, '10485776'),
-    (e: any) => e instanceof InputCommandError && e.code === 'focus_mismatch' && e.dispatched === 'no',
-  );
-  await sendReturnInInstance(INST, '10485776', { focusCheck: false });
-  assert.equal(cmds[2].at(-1), '0');
-  // A non-numeric window id never reaches the container.
-  await assert.rejects(sendReturnInInstance(INST, '0x1; rm -rf /'), (e: any) => e.dispatched === 'no');
-  assert.equal(cmds.length, 3);
-
-  // woc_discard_draft: window not found -> nothing dispatched; then success. Never contains Return.
-  await assert.rejects(
-    clearInputInInstance(INST),
-    (e: any) => e instanceof InputCommandError && e.code === 'input_precondition_failed' && e.dispatched === 'no',
-  );
-  await clearInputInInstance(INST);
-  assert.deepEqual(cmds[4], ['timeout', '-k', '1', String(INPUT_KILL_AFTER_SEC), 'bash', '-c', CLEAR_INPUT_SCRIPT]);
-  assert.doesNotMatch(CLEAR_INPUT_SCRIPT, /key Return/);
-
-  // woc_draft_reply: text travels base64 as an argument, never inside the script; focus -> clear -> paste, no Return.
-  await pasteDraftInInstance(INST, '你好 `$(id)`');
-  assert.deepEqual(cmds[5], [
-    'timeout', '-k', '1', String(DRAFT_PASTE_KILL_AFTER_SEC), 'bash', '-c', DRAFT_PASTE_SCRIPT,
-    'woc-draft', Buffer.from('你好 `$(id)`', 'utf8').toString('base64'),
-  ]);
-  const order = ['xclip -selection clipboard -i', WECHAT_FOCUS_INPUT, ' key ctrl+a', ' key BackSpace', ' key ctrl+v'].map((part) => {
-    const at = DRAFT_PASTE_SCRIPT.indexOf(part);
-    assert.ok(at >= 0, part.slice(0, 30));
-    return at;
-  });
-  assert.deepEqual(order, [...order].sort((x, y) => x - y));
-  assert.doesNotMatch(DRAFT_PASTE_SCRIPT, /key Return/);
-
-  // Chat primitives are WeChat-only: other app types never reach the container.
-  const browser: any = { ...INST, id: 'c0ffee1234', appType: 'chromium' };
-  for (const run of [() => pasteDraftInInstance(browser, 'x'), () => clearInputInInstance(browser), () => sendReturnInInstance(browser, '10485776')]) {
-    await assert.rejects(run(), (e: any) => e instanceof InputCommandError && e.dispatched === 'no');
+  const browser = { ...INST, id: 'c0ffee1234', appType: 'chromium' };
+  for (const run of [() => pasteDraftInInstance(browser, 'x', WINDOW, () => false), () => clearInputInInstance(browser, WINDOW),
+    () => sendReturnInInstance(browser, WINDOW)]) {
+    await assert.rejects(run(), (e: unknown) => e instanceof InputCommandError && e.dispatched === 'no');
   }
-  assert.equal(cmds.length, 6);
+  assert.equal(cmds.length, 4);
 });
 
-test('focus script clicks the WeChat chat input and restores the pointer; without a WeChat window it dispatches nothing', () => {
-  const fake = makeFakeX('10 10');
-  const focused = runScript(`set -e\n${WECHAT_FOCUS_INPUT}`, [], fake.env);
-  assert.equal(focused.status, 0, focused.stderr);
-  const calls = fake.calls();
-  // 1836x884 main window: input box at (right - 200, bottom - 80)
-  const at = (c: string) => calls.indexOf(c);
-  assert.ok(at('mousemove 1636 804') >= 0 && at('mousemove 1636 804') < at('click 1'), calls.join(' | '));
-  assert.ok(at('click 1') < at('key ctrl+End') && at('key ctrl+End') < at('mousemove 10 10'), calls.join(' | '));
-  assert.ok(focused.ms < 2000, `focus took ${focused.ms}ms`);
+test('composer cleanup only clears in the pinned window and works when the pointer is already there', () => {
+  const clear = (env: NodeJS.ProcessEnv) => runScript(CLEAR_INPUT_SCRIPT, ['woc-clear-input', ...PIN], env);
+  for (const pointer of ['10 10', '1636 804']) {
+    const fake = makeFakeX(pointer);
+    const result = clear(fake.env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.ms < 2000, `clear took ${result.ms}ms`);
+    const calls = fake.calls();
+    assert.ok(calls.indexOf('mousemove 1636 804') < calls.indexOf('click 1'));
+    assert.deepEqual(calls.filter((c) => / key /.test(` ${c}`)).map((c) => c.replace(/^keyup --delay 0 .* key /, 'key ')),
+      ['key ctrl+a', 'key BackSpace']);
+    assert.equal(calls.at(-1), `mousemove ${pointer}`);
+  }
 
-  // Same script with the pointer already resting on the input box: still immediate (the `--sync` trap).
-  const resting = makeFakeX('1636 804');
-  const again = runScript(`set -e\n${WECHAT_FOCUS_INPUT}`, [], resting.env);
-  assert.equal(again.status, 0, again.stderr);
-  assert.ok(again.ms < 2000, `focus took ${again.ms}ms`);
+  const fake = makeFakeX();
+  assert.equal(clear({ ...fake.env, XDO_NOWINDOW: '1' }).status, 4);
+  assert.equal(clear({ ...fake.env, XDO_DIALOG: '1' }).status, 4);
+  assert.equal(fake.calls().some((c) => /^(click|mousemove)|key /.test(c)), false);
+});
 
-  // Whole clear-input script end to end: focus, select all, delete — and no Return anywhere.
-  const clearFake = makeFakeX('10 10');
-  const cleared = runScript(CLEAR_INPUT_SCRIPT, [], clearFake.env);
-  assert.equal(cleared.status, 0, cleared.stderr);
-  const keys = clearFake.calls().filter((c) => / key /.test(` ${c}`)).map((c) => c.replace(/^keyup --delay 0 .* key /, 'key '));
-  assert.deepEqual(keys, ['key ctrl+End', 'key ctrl+a', 'key BackSpace']);
+test('video drag refuses an out-of-root source before emitting X11 input', () => {
+  const fake = makeFakeX();
+  const video = join(dir, 'out-of-root.mp4');
+  writeFileSync(video, 'test');
+  const result = runScript(VIDEO_STAGE_SCRIPT, ['woc-stage-video', video, ':99', WINDOW.id, '900', '400',
+    '1000', join(dir, 'allowed'), '', ...PIN.slice(1)], fake.env);
+  assert.equal(result.status, 12);
+  assert.deepEqual(fake.calls(), []);
+});
 
-  const none = makeFakeX('10 10');
-  const missing = runScript(CLEAR_INPUT_SCRIPT, [], { ...none.env, XDO_NOWINDOW: '1' });
-  assert.equal(missing.status, 3);
-  assert.match(missing.stderr, /未找到微信聊天窗口/);
-  assert.equal(none.calls().filter((c) => /^(click|mousemove)|key /.test(c)).length, 0);
+test('video drag rejects a changed prepared token source before emitting X11 input', () => {
+  const fake = makeFakeX();
+  // The Linux container uses GNU stat/sha256sum; model their outputs on macOS too.
+  const bin = mkdtempSync(join(dir, 'video-tools-'));
+  for (const [command, script] of [['stat', 'printf "24\\n"'], ['sha256sum', 'printf "other  -\\n"']]) {
+    writeFileSync(join(bin, command), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  }
+  const video = join(dir, 'changed-video.mp4');
+  writeFileSync(video, 'different video bytes');
+  const result = runScript(VIDEO_STAGE_SCRIPT, ['woc-stage-video', video, ':99', WINDOW.id, '900', '400',
+    '1000', dir, '1'.repeat(64), ...PIN.slice(1)], { ...fake.env, PATH: `${bin}:${fake.env.PATH}` });
+  assert.equal(result.status, 17);
+  assert.deepEqual(fake.calls(), []);
 });
 
 // ---------- fingerprint bitmap helpers ----------

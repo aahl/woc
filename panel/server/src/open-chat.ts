@@ -81,54 +81,66 @@ export interface OpenChatDeps {
   dismiss?: typeof dismissChatSearch;
 }
 
-export type OpenChatResult = { ok: true; header_digest: string; kind: ChatKind } |
-  { ok: false; error: string; click_attempted: boolean };
+export type OpenChatResult = { ok: true; fingerprint: SessionFingerprint } |
+  { ok: false; error: string; click_attempted: boolean; desktop_uncertain: boolean };
 
 export async function openChat(inst: Instance, username: string, deps: OpenChatDeps, human: () => boolean): Promise<OpenChatResult> {
   let popup: ChatSearchPopup | null = null;
   let clicked = false;
-  const failure = (error: string) => ({ ok: false as const, error, click_attempted: clicked });
-  try {
-    const target = await (deps.lookup ?? msgdbOpenChatTarget)(inst, username);
-    if (!target.ok) return failure(target.error ?? 'chat_lookup_failed');
-    const { name, kind, member_count } = target;
-    if (typeof name !== 'string' || !normalize(name) || (kind !== 'group' && kind !== 'contact')) return failure('chat_lookup_failed');
-    if (human()) return failure('human_in_control');
-    popup = await (deps.search ?? searchChatInInstance)(inst, name);
-    if (!popup) return failure('search_popup_unverified');
-    const { width, height } = popup.rect;
-    const dims = parsePngDimensions(popup.png);
-    if (dims.width !== width || dims.height !== height) return failure('search_popup_unverified');
-    const candidates = visibleChatCandidates(await deps.ocr(popup.png), height);
-    if (!candidates) return failure('search_results_unverified');
-    if (candidates.length !== 1) return failure(candidates.length ? 'ambiguous_chat' : 'chat_not_found');
-    const [candidate] = candidates;
-    if (candidate.kind !== kind) return failure('chat_type_mismatch');
-    const [left, top, right, bottom] = candidate.box;
-    if (right > width || right <= left || bottom <= top) return failure('search_results_unverified');
-    const y = Math.max(0, top - 6);
-    const lines = await deps.ocr(popup.png, { x: avatarWidth, y, width: width - avatarWidth, height: Math.min(height, bottom + 6) - y });
-    const names = lines.filter((r) => r.box[0] < 60 && r.score >= .8);
-    if (names.length !== 1 || normalize(names[0].text) !== normalize(name)) return failure('chat_name_mismatch');
-    if (human()) return failure('human_in_control');
-    clicked = true;
-    const popupMain = popup.main;
-    await (deps.click ?? clickChatSearchResult)(inst, popup, { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) });
-    popup = null;
-    const fp = await deps.capture(inst);
-    if (fp.headerInkPixels < MIN_HEADER_INK_PIXELS) return failure('opened_title_unverified');
-    if (fp.wechatWindow.id !== popupMain) return failure('opened_title_unverified');
-    const header = encodeGrayPng(fp.headerGray, fp.headerRegion.width, fp.headerRegion.height);
-    const title = await deps.ocr(header);
-    if (title.length !== 1 || title[0].score < .8 || !matchesOpenChatTitle(title[0].text, name, kind, member_count)) {
-      return failure('opened_title_mismatch');
+  let desktopUncertain = false;
+  const failure = (error: string) => ({ ok: false as const, error, click_attempted: clicked, desktop_uncertain: desktopUncertain });
+  const open = async (): Promise<OpenChatResult> => {
+    try {
+      const target = await (deps.lookup ?? msgdbOpenChatTarget)(inst, username);
+      if (!target.ok) return failure(target.error ?? 'chat_lookup_failed');
+      const { name, kind, member_count } = target;
+      if (typeof name !== 'string' || !normalize(name) || (kind !== 'group' && kind !== 'contact')) return failure('chat_lookup_failed');
+      if (human()) return failure('human_in_control');
+      desktopUncertain = true;
+      popup = await (deps.search ?? searchChatInInstance)(inst, name, human);
+      if (!popup) return failure('search_popup_unverified');
+      const { width, height } = popup.rect;
+      const dims = parsePngDimensions(popup.png);
+      if (dims.width !== width || dims.height !== height) return failure('search_popup_unverified');
+      const candidates = visibleChatCandidates(await deps.ocr(popup.png), height);
+      if (!candidates) return failure('search_results_unverified');
+      if (candidates.length !== 1) return failure(candidates.length ? 'ambiguous_chat' : 'chat_not_found');
+      const [candidate] = candidates;
+      if (candidate.kind !== kind) return failure('chat_type_mismatch');
+      const [left, top, right, bottom] = candidate.box;
+      if (right > width || right <= left || bottom <= top) return failure('search_results_unverified');
+      const y = Math.max(0, top - 6);
+      const lines = await deps.ocr(popup.png, { x: avatarWidth, y, width: width - avatarWidth, height: Math.min(height, bottom + 6) - y });
+      const names = lines.filter((r) => r.box[0] < 60 && r.score >= .8);
+      if (names.length !== 1 || normalize(names[0].text) !== normalize(name)) return failure('chat_name_mismatch');
+      if (human()) return failure('human_in_control');
+      clicked = true;
+      const popupMain = popup.main;
+      await (deps.click ?? clickChatSearchResult)(inst, popup, { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) });
+      popup = null;
+      const fp = await deps.capture(inst);
+      if (fp.headerInkPixels < MIN_HEADER_INK_PIXELS || fp.wechatWindow.id !== popupMain) return failure('opened_title_unverified');
+      const header = encodeGrayPng(fp.headerGray, fp.headerRegion.width, fp.headerRegion.height);
+      const title = await deps.ocr(header);
+      if (title.length !== 1 || title[0].score < .8 || !matchesOpenChatTitle(title[0].text, name, kind, member_count)) {
+        return failure('opened_title_mismatch');
+      }
+      if (human()) return failure('human_in_control');
+      return { ok: true, fingerprint: fp };
+    } catch (e) {
+      const code = e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'open_chat_failed';
+      if (!popup && !clicked && code === 'human_in_control') desktopUncertain = false;
+      return failure(code);
     }
-    if (human()) return failure('human_in_control');
-    return { ok: true as const, header_digest: fp.headerDigest, kind };
-  } catch (e) {
-    const code = e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'open_chat_failed';
-    return failure(code);
-  } finally {
-    if (popup && !human()) await (deps.dismiss ?? dismissChatSearch)(inst, popup).catch(() => {});
+  };
+  const result = await open();
+  if (popup && !human() && !result.ok) {
+    try {
+      await (deps.dismiss ?? dismissChatSearch)(inst, popup);
+      return { ...result, desktop_uncertain: clicked };
+    } catch {
+      // The search popup is no longer safely identifiable or did not close.
+    }
   }
+  return result;
 }

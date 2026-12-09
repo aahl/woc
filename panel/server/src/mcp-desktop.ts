@@ -302,7 +302,7 @@ export function collectDemuxedStream(
 }
 
 // 在实例容器内执行命令并直接收集原始二进制 stdout（用于内存截屏/视频抽帧，带超时和字节上限）。
-async function execCaptureBuffer(
+export async function execCaptureBuffer(
   inst: Instance,
   cmd: string[],
   user = 'abc',
@@ -330,7 +330,7 @@ export interface ScriptResult {
 
 // dispatched='no'：确定没有任何点击 / 滚轮 / 按键发出；'unknown'：可能已部分执行。
 export class InputCommandError extends Error {
-  readonly code: 'input_timeout' | 'focus_mismatch' | 'input_precondition_failed' | 'input_failed';
+  readonly code: 'input_timeout' | 'focus_mismatch' | 'input_precondition_failed' | 'input_failed' | 'human_in_control';
   readonly dispatched: 'no' | 'unknown';
 
   constructor(code: InputCommandError['code'], dispatched: InputCommandError['dispatched'], message: string) {
@@ -408,7 +408,7 @@ export function collectScriptResult(
 
 // 在实例容器内以 `timeout -k 1 N bash -c script` 执行输入脚本：超过 N 秒整组进程被 SIGTERM（再 1 秒 SIGKILL），
 // 所以调用返回之后不会再有迟到的点击 / 按键；面板侧超时比容器内再多留 3 秒。
-async function execInputScript(
+export async function execInputScript(
   inst: Instance,
   script: string,
   args: string[],
@@ -675,27 +675,16 @@ export async function scrollInInstance(
   }
 }
 
-// ---------- 视频消息发送（实验性）：三种派发机制，都只能确认「已派发」 ----------
-export type VideoSendMechanism = 'drag' | 'dialog' | 'clipboard';
-
+// ---------- 视频拖入已验证的微信会话（仅暂存，不按发送键） ----------
 export interface VideoSendOptions {
   path: string;
-  mechanism: VideoSendMechanism;
   display: string;
-  winId: string;
-  dropX: number; // 拖放 / 粘贴目标（原生屏幕坐标）
+  window: WechatWindowRect;
+  dropX: number;
   dropY: number;
-  attachX: number; // 「文件」按钮（dialog 机制）
-  attachY: number;
   maxBytes: number;
-  allowedRoots: string[]; // 允许的实例内目录前缀（共享目录可在这里放开）
-}
-
-export interface VideoSendResult {
-  mechanism: VideoSendMechanism;
-  stage: string;
-  sizeBytes: number;
-  resolvedPath: string;
+  allowedRoots: string[];
+  sha256?: string;
 }
 
 // 视频发送失败：dispatched='no' 表示确定没有向界面发出任何输入（路径校验、缺少工具、找不到拖放源等）。
@@ -710,12 +699,17 @@ export class VideoSendError extends Error {
   }
 }
 
-export const VIDEO_SEND_SCRIPT = [
+// 校验主窗口仍是活动窗口、没有第二个微信窗口，而且仍在截图中的位置。
+const WECHAT_WINDOW_GUARD = 'guard() { [ "$(xdotool getactivewindow)" = "$win" ] && [ "$(xdotool search --onlyvisible --class "^wechat$" 2>/dev/null)" = "$win" ] && [ "$(xdotool getwindowgeometry --shell "$win" | awk -F= \'/^(X|Y|WIDTH|HEIGHT)=/{print $2}\' | paste -sd " " -)" = "$*" ]; }';
+
+const windowGeometryArgs = (win: WechatWindowRect) => [win.x, win.y, win.width, win.height].map(String);
+const WINDOW_ARGS = 'win="$1"; shift';
+
+export const VIDEO_STAGE_SCRIPT = [
   'set -eu',
-  'path="$1"; mech="$2"; display="$3"; win="$4"; dropx="$5"; dropy="$6"; attachx="$7"; attachy="$8"; maxbytes="$9"; roots="${10}"',
+  'path="$1"; display="$2"; win="$3"; dropx="$4"; dropy="$5"; maxbytes="$6"; roots="$7"; expected_sha="$8"; shift 8',
   'export DISPLAY="$display"',
   'command -v xdotool >/dev/null 2>&1 || { echo "xdotool 缺失，请先升级实例" >&2; exit 127; }',
-  'command -v xclip >/dev/null 2>&1 || { echo "xclip 缺失，请先升级实例" >&2; exit 127; }',
   // 路径/类型/体积校验：全部发生在任何输入之前
   'rp=$(readlink -f -- "$path" 2>/dev/null) || { echo "path_not_found" >&2; exit 11; }',
   'root_ok=0',
@@ -731,101 +725,59 @@ export const VIDEO_SEND_SCRIPT = [
   'size=$(stat -c %s -- "$rp") || { echo "stat_failed" >&2; exit 13; }',
   '[ "$size" -le "$maxbytes" ] || { echo "file_too_large" >&2; exit 14; }',
   'case "${rp##*.}" in mp4|MP4|mov|MOV|m4v|M4V) ;; *) echo "unsupported_video_extension" >&2; exit 15;; esac',
-  'printf "SIZE\\t%s\\n" "$size"',
-  'printf "PATH\\t%s\\n" "$rp"',
+  'if [ -n "$expected_sha" ]; then',
+  '  [ "$rp" = "$path" ] || exit 17',
+  '  live_sha=$(sha256sum < "$rp") || exit 17',
+  '  [ "${live_sha%% *}" = "$expected_sha" ] || exit 17',
+  'fi',
   // 记住指针位置，结束后还原，避免把用户的鼠标留在聊天区
   'eval "$(xdotool getmouselocation --shell 2>/dev/null | grep -E \'^(X|Y)=[0-9]+$\')" 2>/dev/null || { X=0; Y=0; }',
   'ox=${X:-0}; oy=${Y:-0}',
   'restore_pointer() { xdotool mousemove "$ox" "$oy" 2>/dev/null || true; }',
-  'xdotool windowactivate --sync "$win" 2>/dev/null || xdotool windowfocus "$win" 2>/dev/null || { echo "wechat_not_focused" >&2; exit 4; }',
-  'sleep 0.15',
-  'if [ "$mech" = "clipboard" ]; then',
-  '  printf "file://%s" "$rp" | xclip -selection clipboard -t text/uri-list',
-  '  sleep 0.15',
-  '  xdotool key --clearmodifiers ctrl+v',
-  '  sleep 0.4',
-  '  xdotool key --clearmodifiers Return',
-  '  echo "STAGE\tpaste_dispatched"',
-  '  exit 0',
-  'fi',
-  'if [ "$mech" = "drag" ]; then',
-  '  command -v python3 >/dev/null 2>&1 || { echo "python3 缺失，请先升级实例" >&2; exit 2; }',
-  '  [ -x /woc/woc-drag-source.py ] || { echo "拖放源缺失，请先升级实例" >&2; exit 2; }',
-  '  python3 /woc/woc-drag-source.py "$rp" >/dev/null 2>&1 &',
-  '  dpid=$!',
-  '  trap \'xdotool mouseup 1 2>/dev/null || true; kill "$dpid" 2>/dev/null || true; restore_pointer\' EXIT',
-  '  wid=""; i=0',
-  '  while [ $i -lt 30 ]; do',
-  '    wid=$(xdotool search --onlyvisible --class \'woc-drag-source\' 2>/dev/null | head -n1 || true)',
-  '    [ -n "$wid" ] || wid=$(xdotool search --onlyvisible --name \'woc-drag-source\' 2>/dev/null | head -n1 || true)',
-  '    [ -n "$wid" ] && break',
-  '    sleep 0.1; i=$((i+1))',
+  WECHAT_WINDOW_GUARD,
+  'guard "$@" || exit 4',
+  'command -v python3 >/dev/null 2>&1 || { echo "python3 缺失，请先升级实例" >&2; exit 2; }',
+  '[ -x /woc/woc-drag-source.py ] || { echo "拖放源缺失，请先升级实例" >&2; exit 2; }',
+  'python3 /woc/woc-drag-source.py "$rp" >/dev/null 2>&1 &',
+  'dpid=$!',
+  'trap \'kill "$dpid" 2>/dev/null || true; restore_pointer\' EXIT',
+  'wid=""; i=0',
+  'while [ $i -lt 30 ]; do',
+  '  for candidate in $(xdotool search --onlyvisible --class "^woc-drag-source$" 2>/dev/null || true); do',
+  '    if [ "$(xdotool getwindowpid "$candidate" 2>/dev/null || true)" = "$dpid" ]; then wid=$candidate; break; fi',
   '  done',
-  '  [ -n "$wid" ] || { echo "drag_source_not_found" >&2; exit 41; }',
-  '  xdotool windowmove "$wid" 8 8 2>/dev/null || true',
-  '  xdotool windowsize "$wid" 96 96 2>/dev/null || true',
-  '  sleep 0.1',
-  '  eval "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null | grep -E \'^(X|Y|WIDTH|HEIGHT)=[0-9]+$\')"',
-  '  if [ "${WIDTH:-0}" -gt 200 ] || [ "${HEIGHT:-0}" -gt 200 ]; then echo "drag_source_too_large ${WIDTH}x${HEIGHT}" >&2; exit 42; fi',
-  '  cx=$((X + WIDTH / 2)); cy=$((Y + HEIGHT / 2))',
-  '  xdotool mousemove "$cx" "$cy"; sleep 0.08',
-  '  xdotool mousedown 1',
-  '  i=0',
-  '  while [ $i -lt 15 ]; do',
-  '    i=$((i+1))',
-  '    tx=$((cx + (dropx - cx) * i / 15)); ty=$((cy + (dropy - cy) * i / 15))',
-  '    xdotool mousemove "$tx" "$ty"; sleep 0.02',
-  '  done',
-  '  xdotool mouseup 1',
-  // 拖放源在 drop 或取消后都会退出；退出只能说明拖拽会话结束，不能证明微信接受了文件
-  '  i=0; while kill -0 "$dpid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done',
-  '  kill "$dpid" 2>/dev/null || true',
-  '  trap - EXIT',
-  '  restore_pointer',
-  // 微信把拖入的视频先放进输入区（待发送）；必须再按一次回车才会发出
-  '  xdotool windowactivate --sync "$win" 2>/dev/null || true',
-  '  sleep 0.6',
-  '  xdotool key --clearmodifiers Return',
-  '  echo "STAGE\tdrag_dispatched"',
-  '  exit 0',
-  'fi',
-  'if [ "$mech" = "dialog" ]; then',
-  '  before=$(xdotool search --onlyvisible --name ".*" 2>/dev/null | sort || true)',
-  '  xdotool mousemove "$attachx" "$attachy"; sleep 0.05',
-  '  xdotool click 1',
-  '  dwid=""; i=0',
-  '  while [ $i -lt 20 ]; do',
-  '    sleep 0.1',
-  '    after=$(xdotool search --onlyvisible --name ".*" 2>/dev/null | sort || true)',
-  '    dwid=$(comm -13 <(printf "%s\\n" "$before") <(printf "%s\\n" "$after") 2>/dev/null | tail -n1 || true)',
-  '    [ -n "$dwid" ] && break',
-  '    i=$((i+1))',
-  '  done',
-  '  [ -n "$dwid" ] || { echo "attach_dialog_not_opened" >&2; exit 31; }',
-  '  eval "$(xdotool getwindowgeometry --shell "$dwid" 2>/dev/null | grep -E \'^(WIDTH|HEIGHT)=[0-9]+$\')"',
-  '  if [ "${WIDTH:-0}" -lt 300 ] || [ "${HEIGHT:-0}" -lt 200 ]; then echo "attachment_dialog_too_small" >&2; exit 31; fi',
-  '  xdotool windowactivate --sync "$dwid" 2>/dev/null || xdotool windowfocus "$dwid" 2>/dev/null || true',
-  '  sleep 0.15',
-  '  printf "%s" "$rp" | xclip -selection clipboard',
-  '  sleep 0.1',
-  '  xdotool key --clearmodifiers ctrl+a',
-  '  xdotool key --clearmodifiers ctrl+v',
-  '  sleep 0.2',
-  '  xdotool key --clearmodifiers Return',
-  '  i=0',
-  '  while [ $i -lt 30 ]; do',
-  '    if ! xdotool search --onlyvisible --name ".*" 2>/dev/null | grep -qx "$dwid"; then',
-  '      restore_pointer',
-  '      echo "STAGE\tdialog_closed"',
-  '      exit 0',
-  '    fi',
-  '    sleep 0.15; i=$((i+1))',
-  '  done',
-  '  restore_pointer',
-  '  echo "dialog_still_open_after_return" >&2',
-  '  exit 33',
-  'fi',
-  'echo "unknown_mechanism" >&2; exit 16',
+  '  [ -n "$wid" ] && break',
+  '  sleep 0.1; i=$((i+1))',
+  'done',
+  '[ -n "$wid" ] || exit 41',
+  'unset X Y WIDTH HEIGHT',
+  'eval "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null | grep -E \'^(X|Y|WIDTH|HEIGHT)=[0-9]+$\')"',
+  'if [ -z "${X:-}" ] || [ -z "${Y:-}" ] || [ "${WIDTH:-0}" -lt 40 ] || [ "${HEIGHT:-0}" -lt 40 ] || [ "$WIDTH" -gt 200 ] || [ "$HEIGHT" -gt 200 ]; then exit 42; fi',
+  'guard "$@" || exit 4',
+  'cx=$((X + WIDTH / 2)); cy=$((Y + HEIGHT / 2)); x=$cx; y=$cy', ...MOVE_POINTER_LINES,
+  'guard "$@" || exit 4',
+  'trap \'xdotool mouseup 1 2>/dev/null || true; kill "$dpid" 2>/dev/null || true; restore_pointer\' EXIT',
+  'xdotool mousedown 1',
+  'i=0',
+  'while [ $i -lt 15 ]; do',
+  '  i=$((i+1))',
+  '  tx=$((cx + (dropx - cx) * i / 15)); ty=$((cy + (dropy - cy) * i / 15))',
+  '  xdotool mousemove "$tx" "$ty"; sleep 0.02',
+  'done',
+  'xdotool mouseup 1',
+  // 拖放结束不代表微信接受了文件；发送前仍需比对暂存后的输入框。
+  'i=0; while kill -0 "$dpid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done',
+  'if kill -0 "$dpid" 2>/dev/null; then exit 43; fi',
+  'wait "$dpid"',
+  'guard "$@" || exit 44',
+  // Focus the staged composer without changing it before the separate Return action.
+  'read -r mx my mw mh <<<"$*"',
+  'x=$((mx + mw - 200)); y=$((my + mh - 80))', ...MOVE_POINTER_LINES.map((line) => line.replace('exit 5', 'exit 44')),
+  'guard "$@" || exit 44',
+  'xdotool click 1',
+  'guard "$@" || exit 44',
+  'trap - EXIT',
+  'restore_pointer',
 ].join('\n');
 
 export type FileKind = 'video' | 'file';
@@ -931,54 +883,39 @@ const VIDEO_SEND_EXIT_MAP: Record<number, [string, 'no' | 'unknown']> = {
   13: ['video_not_regular_file', 'no'],
   14: ['video_too_large', 'no'],
   15: ['unsupported_video_extension', 'no'],
-  16: ['unknown_mechanism', 'no'],
-  31: ['attach_dialog_not_opened', 'no'],
-  33: ['dialog_rejected_path', 'unknown'],
+  17: ['video_file_changed', 'no'],
   41: ['drag_source_not_found', 'no'],
+  42: ['video_drag_source_invalid', 'no'],
+  43: ['video_drag_unconfirmed', 'unknown'],
+  44: ['focus_mismatch', 'unknown'],
   124: ['video_send_timeout', 'unknown'],
+  5: ['video_drag_source_unreachable', 'no'],
   137: ['video_send_timeout', 'unknown'],
   127: ['video_tools_missing', 'no'],
 };
 
-// 发送视频：路径校验 → 按 mechanism 派发（drag / dialog / clipboard）→ 还原指针。
-// 三种机制都只能确认「输入已派发」，无法确认微信真的上传/发送成功。
-export async function sendVideoInInstance(inst: Instance, opts: VideoSendOptions): Promise<VideoSendResult> {
+export async function stageVideoInInstance(inst: Instance, opts: VideoSendOptions): Promise<void> {
+  assertWechatInstance(inst);
   if (!/^:[0-9]+(\.[0-9]+)?$/.test(opts.display)) {
-    throw new Error('实例 DISPLAY 名称非法');
+    throw new VideoSendError('input_precondition_failed', 'no', '实例 DISPLAY 名称非法');
   }
   const res = await execInputScript(
     inst,
-    VIDEO_SEND_SCRIPT,
+    VIDEO_STAGE_SCRIPT,
     [
-      'woc-send-video',
-      opts.path,
-      opts.mechanism,
-      opts.display,
-      opts.winId,
-      String(Math.round(opts.dropX)),
-      String(Math.round(opts.dropY)),
-      String(Math.round(opts.attachX)),
-      String(Math.round(opts.attachY)),
-      String(opts.maxBytes),
-      opts.allowedRoots.join(':'),
+      'woc-stage-video', opts.path, opts.display, opts.window.id,
+      String(Math.round(opts.dropX)), String(Math.round(opts.dropY)),
+      String(opts.maxBytes), opts.allowedRoots.join(':'), opts.sha256 ?? '', ...windowGeometryArgs(opts.window),
     ],
     28,
   );
-  const lines = res.stdout.split(/\r?\n/);
-  const sizeLine = lines.find((l) => l.startsWith('SIZE\t'));
-  const pathLine = lines.find((l) => l.startsWith('PATH\t'));
-  const stageLine = lines.find((l) => l.startsWith('STAGE\t'));
-  const sizeBytes = sizeLine ? Number(sizeLine.split('\t')[1]) : 0;
-  const resolvedPath = pathLine ? pathLine.split('\t')[1] : opts.path;
-  if (res.exitCode === 0 && stageLine) {
-    return { mechanism: opts.mechanism, stage: stageLine.split('\t')[1], sizeBytes, resolvedPath };
-  }
+  if (res.exitCode === 0) return;
   const [code, dispatched] = VIDEO_SEND_EXIT_MAP[res.exitCode] ?? ['video_send_failed', 'unknown'];
   const detail = (res.stderr || res.stdout || `退出码 ${res.exitCode}`).trim().slice(0, 300);
   throw new VideoSendError(code, dispatched, detail);
 }
 
-// 检测坐标是否落入微信主窗口右下角「发送(S)」按钮防误触区（防止经 woc_click 绕过草稿确认链路）。
+// 不允许通用 woc_click 直接点微信主窗口右下角「发送(S)」按钮。
 export function isInSendButtonZone(x: number, y: number, win: WechatWindowRect | null): boolean {  if (!win) return false;
   return (
     x >= win.x + win.width - 160 &&
@@ -1525,37 +1462,20 @@ export function encodeGrayPng(gray: Buffer, width: number, height: number): Buff
 }
 
 
-// 「锁定当前会话」：粘贴前先把焦点送进微信主窗口当前会话的输入框，不再依赖用户事先点好光标
-// （焦点停在搜索框、消息列表或别的窗口时，Ctrl+V 和回车都会落空）。
-// 主窗口 = class wechat、标题「微信」、尺寸像主窗口的最大那个（排除登录框、图片查看、小程序等）。
-// 输入框在会话区底部、高度固定：点「窗口底边上方 80px、可见右缘左侧 200px」（避开右下角「发送」按钮），
-// 再 Ctrl+End 把光标移到草稿末尾，粘贴内容总是追加在已有草稿之后。鼠标点完放回原处。
-// 找不到主窗口或输入框不在屏幕内就报错退出，不盲发。
+// 只在与截图一致的活动主窗口里聚焦输入框；不要主动激活其它窗口或依赖旧坐标。
 export const WECHAT_FOCUS_INPUT = [
+  'guard "$@" || exit 4',
+  'read -r mx my mw mh <<<"$*"',
   'read -r sw sh <<<"$(xdotool getdisplaygeometry)"',
-  'best=0; main=""',
-  "for c in $(xdotool search --onlyvisible --class '^wechat$' 2>/dev/null); do",
-  '  case "$(xdotool getwindowname "$c" 2>/dev/null)" in 微信|Weixin|WeChat) ;; *) continue ;; esac',
-  "  eval \"$(xdotool getwindowgeometry --shell \"$c\" | grep -E '^(X|Y|WIDTH|HEIGHT)=-?[0-9]+$')\"",
-  '  [ "${WIDTH:-0}" -ge 600 ] && [ "${HEIGHT:-0}" -ge 400 ] || continue',
-  '  [ $((WIDTH * HEIGHT)) -gt "$best" ] || continue',
-  '  best=$((WIDTH * HEIGHT)); main=$c; mx=$X; my=$Y; mw=$WIDTH; mh=$HEIGHT',
-  'done',
-  '[ -n "$main" ] || { echo "未找到微信聊天窗口：请确认微信已登录、主窗口未最小化" >&2; exit 3; }',
-  'right=$((mx + mw)); [ "$right" -le "$sw" ] || right=$sw',
-  'cx=$((right - 200)); cy=$((my + mh - 80))',
-  'if [ "$cx" -lt $((mx + 400)) ] || [ "$cy" -lt 0 ] || [ "$cy" -ge "$sh" ]; then',
-  '  echo "微信输入框不在可视区域内：请把浏览器窗口放大后再发" >&2; exit 3',
-  'fi',
+  'cx=$((mx + mw - 200)); cy=$((my + mh - 80))',
+  'if [ "$mw" -lt 600 ] || [ "$mh" -lt 400 ] || [ "$mx" -lt 0 ] || [ "$my" -lt 0 ] || [ $((mx + mw)) -gt "$sw" ] || [ $((my + mh)) -gt "$sh" ]; then exit 3; fi',
   'eval "$(xdotool getmouselocation --shell | grep -E \'^(X|Y)=[0-9]+$\')"; ox=$X; oy=$Y',
-  'xdotool windowactivate --sync "$main" >/dev/null 2>&1 || true',
+  'trap \'xdotool mousemove "$ox" "$oy" 2>/dev/null || true\' EXIT',
   RELEASE_MODS,
-  // 不用 mousemove --sync：xdotool 3.20160805（Debian bookworm）在指针已停在目标坐标时会空等 500×30ms=15s。
-  'xdotool mousemove "$cx" "$cy"',
-  'sleep 0.05',
+  'x=$cx; y=$cy', ...MOVE_POINTER_LINES,
+  'guard "$@" || exit 4',
   'xdotool click 1',
-  'xdotool key ctrl+End',
-  'xdotool mousemove "$ox" "$oy"',
+  'guard "$@" || exit 10',
 ].join('\n');
 
 
@@ -1603,7 +1523,7 @@ export interface ChatSearchPopup {
   png: Buffer;
 }
 
-export async function searchChatInInstance(inst: Instance, name: string): Promise<ChatSearchPopup | null> {
+export async function searchChatInInstance(inst: Instance, name: string, human: () => boolean): Promise<ChatSearchPopup | null> {
   assertWechatInstance(inst);
   const info = await wechatWindowInfo(inst);
   const win = info.wechatWindow;
@@ -1612,6 +1532,7 @@ export async function searchChatInInstance(inst: Instance, name: string): Promis
     throw new InputCommandError('input_precondition_failed', 'no', 'WeChat search layout is not supported');
   }
   const result = await withClipLock(inst.id, async () => {
+    assertNoHuman(human);
     cancelClipRestore(inst.id);
     try {
       return await execInputScript(inst, [
@@ -1625,6 +1546,7 @@ export async function searchChatInInstance(inst: Instance, name: string): Promis
         CLIP_SAVE,
         '[ "$(windows)" = "$main" ] && [ "$(xdotool getactivewindow)" = "$main" ] && [ "$(geometry "$main")" = "$wx $wy $ww $wh" ] || exit 4',
         'x=$((wx+125)); y=$((wy+57))', ...MOVE_POINTER_LINES,
+        '[ "$(windows)" = "$main" ] && [ "$(xdotool getactivewindow)" = "$main" ] && [ "$(geometry "$main")" = "$wx $wy $ww $wh" ] || exit 4',
         'xdotool click 1; sleep .2',
         '[ "$(xdotool getactivewindow)" = "$main" ] && [ "$(green)" -ge 40 ] || exit 10',
         `printf %s "$7" | base64 -d > ${CLIP_DIR}/typed.txt`,
@@ -1672,8 +1594,10 @@ export async function clickChatSearchResult(inst: Instance, popup: ChatSearchPop
 
 export async function dismissChatSearch(inst: Instance, popup: ChatSearchPopup): Promise<void> {
   const { x, y, width, height } = popup.rect;
-  await execInputScript(inst, `${SEARCH_CAPTURE}\n${SEARCH_POPUP_GUARD}\nxdotool key Escape`,
-    ['woc-chat-dismiss', popup.main, popup.id, popup.display, String(x), String(y), String(width), String(height)], 3);
+  const script = [SEARCH_CAPTURE, SEARCH_POPUP_GUARD, 'xdotool key Escape; sleep .2',
+    '[ "$(windows)" = "$1" ] && [ "$(xdotool getactivewindow)" = "$1" ] || exit 10'].join('\n');
+  assertInputOk(await execInputScript(inst, script,
+    ['woc-chat-dismiss', popup.main, popup.id, popup.display, String(x), String(y), String(width), String(height)], 3), '关闭微信搜索框');
 }
 
 // 起草：把焦点送进微信当前会话的输入框、清空残留、粘贴文字。绝不按回车。
@@ -1684,22 +1608,19 @@ export const DRAFT_PASTE_SCRIPT = [
   CLIP_SAVE,
   `printf %s "$1" | base64 -d > ${CLIP_DIR}/typed.txt`,
   `xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
-  WECHAT_FOCUS_INPUT,
-  xdoKey('ctrl+a'),
-  'sleep 0.05',
-  xdoKey('BackSpace'),
-  'sleep 0.05',
+  'shift', WINDOW_ARGS, WECHAT_WINDOW_GUARD, WECHAT_FOCUS_INPUT,
   xdoKey('ctrl+v'),
 ].join('\n');
 
-export async function pasteDraftInInstance(inst: Instance, text: string): Promise<void> {
+export async function pasteDraftInInstance(inst: Instance, text: string, win: WechatWindowRect, human: () => boolean): Promise<void> {
   assertWechatInstance(inst);
   const b64 = Buffer.from(text, 'utf8').toString('base64');
   await withClipLock(inst.id, async () => {
+    assertNoHuman(human);
     cancelClipRestore(inst.id);
     try {
       assertInputOk(
-        await execInputScript(inst, DRAFT_PASTE_SCRIPT, ['woc-draft', b64], DRAFT_PASTE_KILL_AFTER_SEC),
+        await execInputScript(inst, DRAFT_PASTE_SCRIPT, ['woc-draft', b64, win.id, ...windowGeometryArgs(win)], DRAFT_PASTE_KILL_AFTER_SEC),
         '粘贴草稿',
       );
     } finally {
@@ -1709,18 +1630,26 @@ export async function pasteDraftInInstance(inst: Instance, text: string): Promis
 }
 
 // 清空微信当前会话输入框（聚焦输入框后 ctrl+a + BackSpace，绝不按回车）。
-export const CLEAR_INPUT_SCRIPT = [...X_PRELUDE, WECHAT_FOCUS_INPUT, xdoKey('ctrl+a'), 'sleep 0.05', xdoKey('BackSpace')].join('\n');
-export async function clearInputInInstance(inst: Instance): Promise<void> {
+export const CLEAR_INPUT_SCRIPT = [...X_PRELUDE, WINDOW_ARGS, WECHAT_WINDOW_GUARD, WECHAT_FOCUS_INPUT,
+  xdoKey('ctrl+a'), 'sleep 0.05', 'guard "$@" || exit 10', xdoKey('BackSpace')].join('\n');
+export async function clearInputInInstance(inst: Instance, win: WechatWindowRect): Promise<void> {
   assertWechatInstance(inst);
-  assertInputOk(await execInputScript(inst, CLEAR_INPUT_SCRIPT, [], INPUT_KILL_AFTER_SEC), '清空输入框');
+  assertInputOk(await execInputScript(inst, CLEAR_INPUT_SCRIPT, ['woc-clear-input', win.id, ...windowGeometryArgs(win)], INPUT_KILL_AFTER_SEC), '清空输入框');
 }
 
-// 起草图片：聚焦微信当前会话输入框并清空残留，再用面板已有的图片粘贴链路写入剪贴板并 Ctrl+V（绝不按回车）。
-export async function pasteDraftImageInInstance(inst: Instance, mime: string, content: Buffer): Promise<void> {
+function assertNoHuman(human: () => boolean): void {
+  if (human()) throw new InputCommandError('human_in_control', 'no', 'Desktop is under human control');
+}
+
+// Reuse image clipboard preparation, but gate the last GUI step after the image is ready.
+export async function pasteDraftImageInInstance(inst: Instance, mime: string, content: Buffer, win: WechatWindowRect, human: () => boolean): Promise<void> {
   assertWechatInstance(inst);
-  await clearInputInInstance(inst);
-  const largeOk = mime === 'image/png' ? await instanceAcceptsLargePng(inst) : false;
-  await pasteImageInInstance(inst, mime, content, largeOk);
+  const largeOk = mime === 'image/png' && await instanceAcceptsLargePng(inst);
+  await pasteImageInInstance(inst, mime, content, largeOk, {
+    beforePaste: () => assertNoHuman(human),
+    script: [WINDOW_ARGS, WECHAT_WINDOW_GUARD, WECHAT_FOCUS_INPUT].join('\n'),
+    args: ['woc-image-paste', win.id, ...windowGeometryArgs(win)],
+  });
 }
 
 // 确认发送专用：校验微信主窗口仍是当前活动窗口后只按一次回车。
@@ -1731,25 +1660,21 @@ export const SEND_RETURN_SCRIPT = [
   'if [ -z "$display" ]; then for x in /tmp/.X11-unix/X*; do [ -e "$x" ] || continue; display=":${x##*X}"; break; done; fi',
   'export DISPLAY="${display:-:1}"',
   'command -v xdotool >/dev/null 2>&1 || { echo "xdotool not installed in instance image" >&2; exit 127; }',
-  'expected="$1"; check="$2"',
-  'if [ "$check" = "1" ]; then',
-  '  active="$(xdotool getactivewindow 2>/dev/null || true)"',
-  '  if [ "$active" != "$expected" ]; then echo "focus_mismatch active=${active:-none} expected=$expected" >&2; exit 4; fi',
-  'fi',
+  WINDOW_ARGS, WECHAT_WINDOW_GUARD,
+  'guard "$@" || exit 4',
   xdoKey('Return'),
 ].join('\n');
 
 export async function sendReturnInInstance(
   inst: Instance,
-  expectedWindowId: string,
-  opts: { focusCheck?: boolean } = {},
+  win: WechatWindowRect,
 ): Promise<void> {
   assertWechatInstance(inst);
-  if (!/^[0-9]{1,20}$/.test(expectedWindowId)) throw new InputCommandError('input_precondition_failed', 'no', '微信主窗口 ID 非法');
+  if (!/^[0-9]{1,20}$/.test(win.id)) throw new InputCommandError('input_precondition_failed', 'no', '微信主窗口 ID 非法');
   const res = await execInputScript(
     inst,
     SEND_RETURN_SCRIPT,
-    ['woc-send-return', expectedWindowId, opts.focusCheck === false ? '0' : '1'],
+    ['woc-send-return', win.id, ...windowGeometryArgs(win)],
     5,
   );
   assertInputOk(res, '发送回车');
