@@ -5,7 +5,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { unlink } from 'node:fs/promises';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
 import { msgdbStatus, msgdbQuery, msgdbMediaLocate, type MsgdbResult } from './msgdb.js';
@@ -612,7 +612,7 @@ export const MCP_DB_TOOLS: Tool[] = [
   {
     name: 'woc_get_media',
     description:
-      'Locate a media message (image/video) and return metadata plus a signed download handle. Images are returned as thumbnails unless the original was downloaded in the client (variant field says which). Videos are the plaintext mp4. The URL works without auth until it expires (24h); to fetch the bytes, GET that URL. Does not return base64.',
+      'Locate a media or attachment message (image/video/file) and return metadata plus a signed download URL. Images are returned as thumbnails unless the original was downloaded in the client (variant field says which). Videos are the plaintext mp4; files are returned as-is with mime inferred from the extension. The URL is absolute, works without auth until it expires (24h), and can be GET directly to fetch the bytes. Does not return base64.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1210,6 +1210,17 @@ export function verifyBearerToken(authHeader: string | undefined, expectedToken:
   return timingSafeEqual(providedHash, expectedHash);
 }
 
+// 媒体下载 URL 的对外 origin：优先显式 WOC_PUBLIC_URL（反代/隧道把 Host 改写成内部地址时必须配），
+// 否则按本次请求推导（trustProxy 已开，req.protocol/hostname 会读 X-Forwarded-Proto/Host）。
+// 只用于拼返回给调用方的链接，不参与鉴权；Host 含可疑字符时放弃，退回相对路径。
+export function mediaOrigin(publicUrl: string, req: FastifyRequest): string | undefined {
+  const fixed = publicUrl.trim().replace(/\/+$/, '');
+  if (fixed) return fixed;
+  const host = req.hostname; // 含端口；trustProxy 开启时会读 X-Forwarded-Host
+  if (!host || /[\s/@\\?#]/.test(host)) return undefined;
+  return `${req.protocol === 'https' ? 'https' : 'http'}://${host}`;
+}
+
 // Per MCP Streamable HTTP spec, reject unexpected browser Origin headers.
 // Non-browser MCP clients omit Origin, which is allowed.
 export function isOriginAllowed(originHeader: string | undefined, allowedHosts: string[]): boolean {
@@ -1755,7 +1766,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         : '')
     : 'Read-only MCP server for WechatOnCloud (WOC). Never assumes stopped instances can be started; check runtime state first.';
 
-  const callTool = async (toolName: string, rawArgs: unknown): Promise<ToolResult> => {
+  const callTool = async (toolName: string, rawArgs: unknown, origin?: string): Promise<ToolResult> => {
     const args: Record<string, unknown> =
       rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
         ? (rawArgs as Record<string, unknown>)
@@ -1817,7 +1828,8 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         mime: meta.mime,
         create_time: meta.create_time,
         media_id: mediaId,
-        url: mediaId ? `/api/admin/instances/${id}/msgdb/media?id=${mediaId}` : undefined,
+        // 绝对地址（带 origin）才能被 MCP 客户端直接 GET；没推导出 origin 时退回相对路径
+        url: mediaId ? `${origin ?? ''}/api/instances/${id}/media?id=${mediaId}` : undefined,
       };
       log(`[mcp] tool=${toolName} instanceId=${id} chat_hash=${createHash('sha256').update(chat).digest('hex').slice(0, 12)} durationMs=${state.now() - t0} ok=true`);
       return jsonTextResult(result, false);
@@ -3849,6 +3861,8 @@ export function registerMcp(
     allowWrite &&
     (deps.allowAutoSend !== undefined ? deps.allowAutoSend === true : process.env.MCP_ALLOW_AUTO_SEND === '1');
   const log = deps.log ?? ((line: string) => console.log(line));
+  // 媒体下载链接的对外 origin（见 mediaOrigin）；空 = 按请求推导
+  const mediaPublicUrl = (process.env.WOC_PUBLIC_URL ?? '').trim();
 
   if (!token) {
     log('[mcp] disabled (MCP_AUTH_TOKEN not set)');
@@ -3956,7 +3970,7 @@ export function registerMcp(
         case 'tools/call': {
           const name = msg.params?.name;
           if (typeof name !== 'string' || !name) return rpcError(-32602, 'Invalid params: name is required');
-          result = await runner.callTool(name, msg.params?.arguments);
+          result = await runner.callTool(name, msg.params?.arguments, mediaOrigin(mediaPublicUrl, req));
           break;
         }
         default:

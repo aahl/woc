@@ -40,6 +40,7 @@ import type { RuntimeState } from '../src/docker.js';
 import { isBlockedAddress } from '../src/media-import.js';
 import {
   isOriginAllowed,
+  mediaOrigin,
   MCP_TOOLS,
   MCP_WRITE_TOOLS,
   parseEditorMaxDiffEnv,
@@ -48,6 +49,19 @@ import {
   type McpDeps,
 } from '../src/mcp.js';
 import type { Instance } from '../src/store.js';
+
+test('mediaOrigin prefers WOC_PUBLIC_URL, else derives from request, rejects junk host', () => {
+  const req = (host: string, protocol: string) => ({ hostname: host, protocol }) as any;
+  // 显式配置优先，并去掉末尾斜杠
+  assert.equal(mediaOrigin('https://woc.example.com/', req('internal:8080', 'http')), 'https://woc.example.com');
+  // 未配置：按 trustProxy 推导出的 protocol + host（含端口）
+  assert.equal(mediaOrigin('', req('panel.lan:8080', 'https')), 'https://panel.lan:8080');
+  assert.equal(mediaOrigin('', req('127.0.0.1:8080', 'http')), 'http://127.0.0.1:8080');
+  // Host 含可疑字符 / 为空 → 放弃，退回相对路径
+  assert.equal(mediaOrigin('', req('evil/../x', 'http')), undefined);
+  assert.equal(mediaOrigin('', req('a@b', 'http')), undefined);
+  assert.equal(mediaOrigin('', req('', 'http')), undefined);
+});
 
 // Minimal valid 1x1 PNG with exact IHDR dimensions (width, height) for unit & integration tests.
 function makeTestPng(width = 1280, height = 616): Buffer {

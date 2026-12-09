@@ -1579,7 +1579,7 @@ app.get('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
 
 // 媒体下载（doc §15.3）：带签名 URL 直接可下（浏览器 <img> 用）；裸请求要求 MCP Bearer。
 // 句柄过期/被篡改一律 403，不区分原因（避免探测面）。
-app.get('/api/admin/instances/:id/msgdb/media', async (req, reply) => {
+app.get('/api/instances/:id/media', async (req, reply) => {
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   const mediaId = String((req.query as any).id ?? '');

@@ -61,7 +61,7 @@
 | `woc_search_messages` | 关键词搜索（整表 LIKE）；给 `chat` 或 `since` 限定范围，否则可能 `scan_truncated` |
 | `woc_list_contacts` | 联系人 / 群搜索（≥2 字符），不返回手机号 |
 | `woc_get_chat_members` | 群成员，从群 protobuf 解析（`source=room_data`，全量含潜水的，名字是群昵称）；解析失败回落消息反推（`degraded=true`，只有发过言的） |
-| `woc_get_media` | 图片/视频元信息 + 签名下载 URL（24 小时有效）；图片优先原图、没下载过回落缩略图（看 `variant`）；不返回 base64，要字节自己 GET 那个 URL |
+| `woc_get_media` | 图片/视频/文件元信息 + 签名下载 URL（绝对地址，24 小时有效）；图片优先原图、没下载过回落缩略图（看 `variant`）；文件按原文件名返回、mime 按扩展名推断；不返回 base64，要字节直接 GET 那个 URL |
 
 - 未读数来自 PC 客户端快照，人一点开会话就清零，只用于展示；读工具不会把消息标记为已读。
 - 限速按实例 120 次/分、单会话 30 次/分；单次响应超过 512 KB 会按整条回退并置 `truncated=true`。
@@ -209,6 +209,7 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 | `MCP_ALLOW_DB_READ` | `0` | `1` 开放读侧 6 个工具 **和** 消息事件流 `/api/events`（本地库解密后的会话 / 消息 / 联系人） |
 | `WOC_EVENTS_CHATS` | 空 | 事件流允许订阅的会话，逗号分隔；空 = 不限制，非空时白名单外返回 `chat_forbidden` 且禁用 `chat=*` |
 | `WOC_EVENTS_POLL_MS` | `5000` | 事件流轮询间隔；只影响「库变了之后多久推送」 |
+| `WOC_PUBLIC_URL` | 空 | `woc_get_media` 返回的下载链接用的对外 origin（如 `https://woc.example.com`）；空 = 按请求的 Host/`X-Forwarded-*` 推导。反代/隧道把 Host 改写成内部地址时必填 |
 | `MCP_DB_INSTANCES` | 空 | 读侧允许的实例 id，逗号分隔；空 = 令牌可见全部实例 |
 
 面板的 Host 白名单（`PANEL_ALLOWED_HOSTS`）对 `/mcp` 同样生效；浏览器带着别的站点的 `Origin` 来访问会被拒绝。

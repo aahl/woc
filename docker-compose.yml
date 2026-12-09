@@ -52,6 +52,9 @@ services:
       # DNS-rebinding 防护：套 HTTPS 反代部署时把对外域名加进 .env（详见 .env.example）。
       # 默认仅放行 loopback + RFC1918 私网，直连 NAS / 局域网无需改动。
       - PANEL_ALLOWED_HOSTS=${PANEL_ALLOWED_HOSTS:-}
+      # 媒体下载 URL 的对外 origin（如 https://woc.example.com）。反代/隧道把 Host 改写成内部地址时必填，
+      # 否则 woc_get_media 返回的绝对 URL 会是内部地址、外部客户端下不到。
+      - WOC_PUBLIC_URL=${WOC_PUBLIC_URL:-}
       # 桌面显示：resize 模式（remote/scale/off）与新实例的启动分辨率（如 1836x884）
       - WOC_VNC_RESIZE=${WOC_VNC_RESIZE:-}
       - WOC_VNC_RESOLUTION=${WOC_VNC_RESOLUTION:-}
