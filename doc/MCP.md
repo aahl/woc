@@ -99,6 +99,7 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 | `woc_click` | 在指定坐标点击 | 全部 |
 | `woc_scroll` | 在指定坐标滚动 | 全部 |
 | `woc_session_header` | 返回当前会话标题栏的原图和它的摘要 `header_digest`（只读，随写工具一起出现） | 微信 |
+| `woc_open_chat` / `woc_open_chat_status` | 按 `username` 打开微信会话并核对标题，**不发送**；另需读侧和本地 OCR | 微信 |
 | `woc_draft_reply` | 清空当前会话的输入框并粘贴一段文字，**不按回车**；返回截图和一次性的 `draft_id` | 微信 |
 | `woc_draft_image` | 清空当前会话的输入框并粘贴一张图片（≤ 4 MiB），**不按回车**；返回截图和一次性的 `draft_id` | 微信 |
 | `woc_confirm_send` | 核对后按一次回车把草稿发出去 | 微信 |
@@ -122,6 +123,15 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 - **不能点发送按钮绕过**：`woc_click` 拒绝点微信主窗口右下角的发送按钮区域。
 - **限速**：写操作每分钟最多 20 次，确认发送每分钟最多 3 次、间隔至少 3 秒。
 - **审计**：每次写操作在面板日志里记一行 `[mcp-audit]`，只有工具名、实例、文字长度、结果和耗时，不含消息内容、截图和令牌。
+
+### 按 username 打开会话（可选）
+
+启用 `MCP_ALLOW_WRITE=1`、`MCP_ALLOW_DB_READ=1` 和 `MCP_CHAT_OCR_URL=http://ocr:8081/ocr`，用 `docker compose --profile ocr up -d --build` 启动。OCR 容器不映射端口；不要将截图发给不可信服务。实例镜像需包含 `open-chat-target` 数据库命令，且必须已有对应账号的解密缓存。仅支持已验证的浅色微信搜索布局；布局不符会拒绝。
+
+1. 调用 `woc_open_chat({instance_id, username})` 拿到 `job_id`；成功受理不等于已经打开。
+2. 轮询 `woc_open_chat_status({instance_id, job_id})`，直到 `state` 为 `opened` 或 `failed`。结果保留五分钟，面板重启即丢失。只有 `opened` 才返回供后续操作使用的 `header_digest`。
+
+工具按数据库的精确 `username` 解析显示名，同账号去空格撞名时拒绝；只在浮框内恰有一个可见联系人或群聊、类型和名称匹配时点击。不会滚动枚举结果，因此**可见唯一不等于全局唯一**，也不是从界面读到了 `username`。群标题的额外成员数只在与群成员数据一致时接受。失败可能已经切换了会话（`click_attempted`），请检查桌面；打开会话可能清除未读。
 
 ### 自动发送（另需 `MCP_ALLOW_AUTO_SEND=1`）
 

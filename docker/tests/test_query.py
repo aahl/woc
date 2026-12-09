@@ -200,6 +200,21 @@ def main() -> int:
     assert direct_members["source"] == "messages" and direct_members["degraded"] is True
     print("7b. 群成员降级路径 ✓")
 
+    assert reader.open_chat_target(DIRECT) == {"name": "阿A", "kind": "contact", "member_count": None}
+    assert reader.open_chat_target(GROUP) == {"name": "测试群", "kind": "group", "member_count": 3}
+    with sqlite3.connect(root / "plain/wxid_test/contact/contact.db") as con:
+        con.execute("INSERT INTO contact VALUES (?, '', ?, '', 1)", ("wxid_collision", "阿\u3000A"))
+        con.execute("UPDATE chat_room SET ext_buffer=NULL WHERE username=?", (GROUP,))
+    for username, code in [(DIRECT, "db_name_collision"), ("wxid_missing", "chat_not_found")]:
+        try:
+            reader.open_chat_target(username)
+        except query.QueryError as exc:
+            assert exc.code == code, exc.code
+        else:
+            raise AssertionError(f"expected {code}")
+    assert reader.open_chat_target(GROUP)["member_count"] is None  # 不得回退到发言人数
+    print("8. 打开会话：按 username 精确查询、同名拒绝、非降级成员数 ✓")
+
     reader.close()
     print("全部通过")
     return 0

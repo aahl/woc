@@ -210,6 +210,39 @@ class Reader:
                 out[row["username"]] = row["remark"] or row["nick_name"] or row["alias"] or row["username"]
         return out
 
+    def open_chat_target(self, username: str) -> dict:
+        con = self._db("contact/contact.db")
+        rows = con.execute(
+            "SELECT remark, nick_name, alias FROM contact WHERE username=? LIMIT 2", (username,)
+        ).fetchall()
+        if len(rows) != 1:
+            raise QueryError("chat_not_found", "没有唯一的会话 username")
+        row = rows[0]
+        name = row["remark"] or row["nick_name"] or row["alias"] or ""
+        spaces = str.maketrans("", "", " \u00a0\u3000")
+        if not name.translate(spaces) or len(name) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise QueryError("chat_name_unavailable", "会话没有可搜索的显示名")
+        collision = con.execute(
+            "SELECT 1 FROM contact WHERE username<>? AND "
+            "replace(replace(replace(coalesce(nullif(remark,''),nullif(nick_name,''),alias,''), ' ', ''), char(160), ''), char(12288), '')=? LIMIT 1",
+            (username, name.translate(spaces)),
+        ).fetchone()
+        if collision:
+            raise QueryError("db_name_collision", "去空格后存在同名联系人或群聊")
+        group = username.endswith("@chatroom")
+        count = None
+        if group:
+            try:
+                room = con.execute("SELECT ext_buffer FROM chat_room WHERE username=?", (username,)).fetchone()
+                if room and room[0]:
+                    members = roomdata.decode_ext_buffer(room[0])
+                    ids = {m["username"] for m in members if m.get("username")}
+                    if ids and len(ids) == len(members):
+                        count = len(ids)
+            except (roomdata.RoomDataError, sqlite3.DatabaseError):
+                pass  # 标题含人数时，调用方在缺少完整人数的情况下拒绝。
+        return {"name": name, "kind": "group" if group else "contact", "member_count": count}
+
     def list_chats(
         self,
         limit: int = 50,

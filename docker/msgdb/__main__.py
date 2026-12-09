@@ -95,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     gm.add_argument("chat")
     gm.add_argument("--account")
 
+    target = sub.add_parser("open-chat-target", help="按精确 username 查询打开会话所需元数据")
+    target.add_argument("username")
+
     st = sub.add_parser("sites", help="查断点偏移（capture 用）")
     st.add_argument("--version", required=True)
     st.add_argument("--arch", required=True)
@@ -183,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = reader.search(args.query, chat=args.chat, since=args.since, limit=args.limit)
             elif args.cmd == "contacts":
                 payload = reader.list_contacts(args.query, limit=args.limit)
+            elif args.cmd == "open-chat-target":
+                payload = reader.open_chat_target(args.username)
             elif args.cmd == "members":
                 payload = reader.get_members(args.chat)
             else:

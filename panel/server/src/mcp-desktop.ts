@@ -1339,7 +1339,9 @@ export function detectPaneFromStrip(
         chosen = cl;
       }
     }
-    if (bestDist > 120) return null;
+    // A dragged sidebar can be far from the layout estimate. Only accept a distant
+    // boundary when it is the sole full-height edge in the detection strip.
+    if (bestDist > 120 && clusters.length !== 1) return null;
   } else {
     for (const cl of clusters) if (cl.score > chosen.score) chosen = cl;
   }
@@ -1583,6 +1585,95 @@ function assertWechatInstance(inst: Instance): void {
   if (instanceAppType(inst) !== 'wechat') {
     throw new InputCommandError('input_precondition_failed', 'no', '该操作只支持微信实例');
   }
+}
+
+const SEARCH_WINDOWS = 'xdotool search --onlyvisible --class "^wechat$" 2>/dev/null || true';
+const SEARCH_CAPTURE = [
+  'set -eu -o pipefail',
+  'grab() { ffmpeg -v error -draw_mouse 0 -f x11grab -video_size "$3x$4" -i "$DISPLAY+$1,$2" -frames:v 1 -f image2pipe -vcodec png -; }',
+  'geometry() { xwininfo -id "$1" | awk \'/Absolute upper-left X:|Absolute upper-left Y:|Width:|Height:/{print $NF}\' | paste -sd " " -; }',
+  `windows() { ${SEARCH_WINDOWS}; }`,
+].join('\n');
+
+export interface ChatSearchPopup {
+  main: string;
+  id: string;
+  display: string;
+  rect: ScreenshotCrop;
+  png: Buffer;
+}
+
+export async function searchChatInInstance(inst: Instance, name: string): Promise<ChatSearchPopup | null> {
+  assertWechatInstance(inst);
+  const info = await wechatWindowInfo(inst);
+  const win = info.wechatWindow;
+  if (!win || !/^[0-9]+$/.test(win.id) || !/^:[0-9]+(\.[0-9]+)?$/.test(info.display) ||
+      win.x < 0 || win.y < 0 || win.x + win.width > info.displayWidth || win.y + win.height > info.displayHeight || win.width < 600 || win.height < 400) {
+    throw new InputCommandError('input_precondition_failed', 'no', 'WeChat search layout is not supported');
+  }
+  const result = await withClipLock(inst.id, async () => {
+    cancelClipRestore(inst.id);
+    try {
+      return await execInputScript(inst, [
+        ...X_PRELUDE, SEARCH_CAPTURE,
+        'main="$1"; export DISPLAY="$2"; wx="$3"; wy="$4"; ww="$5"; wh="$6"',
+        'command -v xwininfo ffmpeg python3 >/dev/null',
+        '[ "$(windows)" = "$main" ] && [ "$(xdotool getactivewindow)" = "$main" ] && [ "$(geometry "$main")" = "$wx $wy $ww $wh" ] || exit 4',
+        // Require the light-theme Qt search focus outline to appear where the search box was clicked.
+        'green() { ffmpeg -v error -draw_mouse 0 -f x11grab -video_size 64x5 -i "$DISPLAY+$((wx+95)),$((wy+42))" -frames:v 1 -f rawvideo -pix_fmt rgb24 - | python3 -c \'import sys; b=sys.stdin.buffer.read(); assert len(b)==960; print(sum(g>r+25 and g>b+15 for r,g,b in zip(b[::3],b[1::3],b[2::3])))\'; }',
+        'before=$(green); [ "$before" -lt 40 ] || exit 3',
+        CLIP_SAVE,
+        '[ "$(windows)" = "$main" ] && [ "$(xdotool getactivewindow)" = "$main" ] && [ "$(geometry "$main")" = "$wx $wy $ww $wh" ] || exit 4',
+        'x=$((wx+125)); y=$((wy+57))', ...MOVE_POINTER_LINES,
+        'xdotool click 1; sleep .2',
+        '[ "$(xdotool getactivewindow)" = "$main" ] && [ "$(green)" -ge 40 ] || exit 10',
+        `printf %s "$7" | base64 -d > ${CLIP_DIR}/typed.txt`,
+        `xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
+        '[ "$(xdotool getactivewindow)" = "$main" ] && [ "$(green)" -ge 40 ] || exit 10',
+        'xdotool key --clearmodifiers ctrl+a ctrl+v',
+        'for delay in .4 .4 .4 .4 .4; do',
+        ' sleep "$delay"; ids=$(windows | grep -vx "$main" || :)',
+        ' if [[ "$ids" =~ ^[0-9]+$ ]]; then sleep .4; printf "%s %s\\n" "$ids" "$(geometry "$ids")"; exit 0; fi',
+        'done',
+      ].join('\n'), ['woc-chat-search', win.id, info.display, String(win.x), String(win.y), String(win.width), String(win.height), Buffer.from(name).toString('base64')], 10);
+    } finally {
+      scheduleClipRestore(inst);
+    }
+  });
+  assertInputOk(result, '搜索微信会话');
+  const match = /^(\d+) (-?\d+) (-?\d+) (\d+) (\d+)$/.exec(result.stdout.trim());
+  if (!match) return null;
+  const [, id, a, b, c, d] = match;
+  const [x, y, width, height] = [a, b, c, d].map(Number);
+  if (x !== win.x + 73 || y !== win.y + 72 || width < 180 || height < 33 ||
+      x + width > win.x + win.width || y + height > win.y + win.height) return null;
+  const rect = { x, y, width, height };
+  const args = [win.id, id, info.display, a, b, c, d];
+  const png = await execCaptureBuffer(inst, ['timeout', '-k', '1', '5', 'bash', '-c', `${SEARCH_CAPTURE}\n${SEARCH_POPUP_GUARD}\ngrab "$4" "$5" "$6" "$7"`, 'woc-chat-popup', ...args]);
+  return { main: win.id, id, display: info.display, rect, png };
+}
+
+const SEARCH_POPUP_GUARD = `export DISPLAY="$3"
+[ "$(xdotool getactivewindow)" = "$1" ] && [ "$(windows | grep -vx "$1" || :)" = "$2" ] && [ "$(geometry "$2")" = "$4 $5 $6 $7" ] || exit 4`;
+
+export async function clickChatSearchResult(inst: Instance, popup: ChatSearchPopup, point: { x: number; y: number }): Promise<void> {
+  const { x, y, width, height } = popup.rect;
+  if (point.x < 48 || point.x >= width || point.y < 0 || point.y >= height) throw new Error('Invalid chat result point');
+  const sha = createHash('sha256').update(popup.png).digest('hex');
+  const script = [SEARCH_CAPTURE, SEARCH_POPUP_GUARD,
+    'live=$(grab "$4" "$5" "$6" "$7" | sha256sum | cut -d" " -f1); [ "$live" = "$8" ] || exit 3',
+    'x="$9"; y="${10}"', ...MOVE_POINTER_LINES, SEARCH_POPUP_GUARD,
+    'xdotool click 1; sleep .35',
+    '[ "$(windows)" = "$1" ] && [ "$(xdotool getactivewindow)" = "$1" ] || exit 10',
+  ].join('\n');
+  assertInputOk(await execInputScript(inst, script, ['woc-chat-select', popup.main, popup.id, popup.display,
+    String(x), String(y), String(width), String(height), sha, String(x + point.x), String(y + point.y)], 7), '打开微信会话');
+}
+
+export async function dismissChatSearch(inst: Instance, popup: ChatSearchPopup): Promise<void> {
+  const { x, y, width, height } = popup.rect;
+  await execInputScript(inst, `${SEARCH_CAPTURE}\n${SEARCH_POPUP_GUARD}\nxdotool key Escape`,
+    ['woc-chat-dismiss', popup.main, popup.id, popup.display, String(x), String(y), String(width), String(height)], 3);
 }
 
 // 起草：把焦点送进微信当前会话的输入框、清空残留、粘贴文字。绝不按回车。

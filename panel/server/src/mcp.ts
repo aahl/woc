@@ -54,6 +54,7 @@ import {
 } from './mcp-desktop.js';
 import { DIAG_RANGES, filterSince, rangeToMs } from './logs.js';
 import { importVideoFromUrl, MediaImportError, videoNameFromUrl } from './media-import.js';
+import { createChatOcr, openChat, type OpenChatDeps, type OpenChatResult } from './open-chat.js';
 
 const MCP_BODY_LIMIT_BYTES = 256 * 1024; // 256 KiB JSON-RPC payload cap
 // Protocol revisions this endpoint answers to; an unknown requested revision is answered with the newest one.
@@ -221,6 +222,7 @@ export interface McpDeps {
   // Runs op while holding the instance input lock (non-reentrant; rejects with statusCode 409 when busy).
   withInputLock?: <T>(inst: Instance, op: () => Promise<T>) => Promise<T>;
   captureSessionFingerprint?: (inst: Instance) => Promise<SessionFingerprint>;
+  openChatDeps?: OpenChatDeps;
   effectiveLimits: (inst: Instance) => { soft: number; hard: number };
   activeVncViewerCount: (id: string) => number;
   getControlLock: (id: string) => ControlLockInfo;
@@ -644,6 +646,20 @@ export const MCP_WRITE_TOOLS: Tool[] = [
       required: ['instance_id'],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_open_chat',
+    description: 'Start opening a WeChat chat by exact database username. Requires write and database access and configured OCR. Returns a job_id to poll with woc_open_chat_status. Opens only a unique visible match, may mark it read, never sends.',
+    inputSchema: { type: 'object', properties: { instance_id: { type: 'string' }, username: { type: 'string' } },
+      required: ['instance_id', 'username'], additionalProperties: false },
+    annotations: WRITE_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: 'woc_open_chat_status',
+    description: 'Check an open-chat job. Only a successful job returns a fresh header_digest. No message has been sent.',
+    inputSchema: { type: 'object', properties: { instance_id: { type: 'string' }, job_id: { type: 'string' } },
+      required: ['instance_id', 'job_id'], additionalProperties: false },
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
@@ -1361,8 +1377,22 @@ function capDbResponse(res: MsgdbResult): MsgdbResult {
 
 function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
   const log = deps.log ?? ((line: string) => console.log(line));
+  const ocrUrl = process.env.MCP_CHAT_OCR_URL?.trim();
+  let openChatDeps = deps.openChatDeps;
+  if (!openChatDeps && state.allowWrite && state.allowDbRead && ocrUrl && deps.captureSessionFingerprint && deps.withInputLock) {
+    try {
+      openChatDeps = { ocr: createChatOcr(ocrUrl), capture: deps.captureSessionFingerprint };
+    } catch {
+      log('[mcp] woc_open_chat disabled: invalid MCP_CHAT_OCR_URL');
+    }
+  }
+  const canOpenChat = state.allowWrite && state.allowDbRead && !!openChatDeps && !!deps.withInputLock;
+  type OpenChatJob = { instanceId: string; endedAt?: number; result?: OpenChatResult };
+  const openChatJobs = new Map<string, OpenChatJob>();
+  const openChatBusy = new Set<string>();
   const writeTools = state.allowWrite
-    ? MCP_WRITE_TOOLS.filter((t) => state.allowAutoSend || (t.name !== 'woc_send_message' && t.name !== 'woc_send_image' && t.name !== 'woc_send_video'))
+    ? MCP_WRITE_TOOLS.filter((t) => (state.allowAutoSend || (t.name !== 'woc_send_message' && t.name !== 'woc_send_image' && t.name !== 'woc_send_video')) &&
+        (canOpenChat || (t.name !== 'woc_open_chat' && t.name !== 'woc_open_chat_status')))
     : [];
   const dbTools = state.allowDbRead ? MCP_DB_TOOLS : [];
   const activeTools = [...MCP_TOOLS, ...dbTools, ...writeTools];
@@ -1774,6 +1804,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
     const t0 = state.now();
     let logInstanceId = '-';
     const isWriteTool =
+      toolName === 'woc_open_chat' ||
       toolName === 'woc_click' ||
       toolName === 'woc_scroll' ||
       toolName === 'woc_draft_reply' ||
@@ -1853,8 +1884,58 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
     }
 
+    if ((toolName === 'woc_open_chat' || toolName === 'woc_open_chat_status') && !canOpenChat) {
+      return jsonTextResult({ ok: false, error: 'unknown_tool', tool: toolName }, true);
+    }
+
     try {
       switch (toolName) {
+        case 'woc_open_chat_status': {
+          const id = requireInstanceId(args);
+          if (!dbInstanceAllowed(id)) return jsonTextResult({ ok: false, error: 'instance_forbidden' }, true);
+          const job = typeof args.job_id === 'string' ? openChatJobs.get(args.job_id) : undefined;
+          if (!job || job.instanceId !== id || (job.endedAt !== undefined && state.now() - job.endedAt >= 300_000)) {
+            return jsonTextResult({ ok: false, error: 'job_not_found' }, true);
+          }
+          if (!job.result) return jsonTextResult({ ok: true, state: 'running' });
+          return jsonTextResult({ state: job.result.ok ? 'opened' : 'failed', ...job.result });
+        }
+        case 'woc_open_chat': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const username = args.username;
+          if (typeof username !== 'string' || !/^[^\s\u0000-\u001f\u007f]{1,256}$/u.test(username)) throw new Error('invalid_argument: invalid username');
+          if (!dbInstanceAllowed(id)) return jsonTextResult({ ok: false, error: 'instance_forbidden' }, true);
+          const inst = deps.findInstance(id);
+          if (!inst) return jsonTextResult({ ok: false, error: 'instance_not_found' }, true);
+          const unsupported = unsupportedApp(toolName, inst, t0, true);
+          if (unsupported) return unsupported;
+          const guard = await checkWriteGuards(inst, false);
+          if (!guard.ok) return jsonTextResult(guard.payload);
+          for (const [key, job] of openChatJobs) {
+            if (job.endedAt !== undefined && state.now() - job.endedAt >= 300_000) openChatJobs.delete(key);
+          }
+          if (openChatBusy.has(id)) return jsonTextResult(inputBusyPayload(id));
+          if (openChatJobs.size >= 64 || openChatBusy.size >= 2) return jsonTextResult({ ok: false, error: 'open_chat_busy' });
+          const jobId = randomBytes(16).toString('hex');
+          const job: OpenChatJob = { instanceId: id };
+          openChatJobs.set(jobId, job);
+          openChatBusy.add(id);
+          void withLock(inst, async () => {
+            state.draftStore.invalidateInstance(id);
+            return openChat(inst, username, openChatDeps!, () => humanInControl(inst) !== null);
+          }).then(
+            (result) => { job.result = result; },
+            (error) => { job.result = { ok: false, error: isInputBusy(error) ? 'input_busy' : 'open_chat_failed', click_attempted: false }; },
+          ).finally(() => {
+            job.endedAt = state.now();
+            openChatBusy.delete(id);
+            const result = job.result!;
+            auditWrite({ tool: toolName, instance_id: id, result: result.ok ? 'ok' : 'rejected',
+              error: result.ok ? undefined : result.error, duration_ms: job.endedAt - t0 });
+          });
+          return jsonTextResult({ ok: true, state: 'running', job_id: jobId });
+        }
         case 'woc_health': {
           const instances = deps.listInstances();
           const [socketProxyOk, runtimes] = await Promise.all([

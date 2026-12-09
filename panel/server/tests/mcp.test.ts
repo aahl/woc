@@ -49,6 +49,7 @@ import {
   type McpDeps,
 } from '../src/mcp.js';
 import type { Instance } from '../src/store.js';
+import { matchesOpenChatTitle, type OcrLine } from '../src/open-chat.js';
 
 test('mediaOrigin prefers WOC_PUBLIC_URL, else derives from request, rejects junk host', () => {
   const req = (host: string, protocol: string) => ({ hostname: host, protocol }) as any;
@@ -953,6 +954,68 @@ test('write tools gate: MCP_ALLOW_WRITE unset/0 exposes only 7 read-only tools a
       const res = await rpc(2, 'tools/call', { name: writeTool.name, arguments: {} });
       assert.equal(res.result.isError, true);
       assert.equal(JSON.parse(res.result.content[0].text).error, 'unknown_tool');
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('open chat title preserves a numeric suffix in the name and only accepts a verified member count', () => {
+  assert.equal(matchesOpenChatTitle('项目组(12)（430）', '项目\u3000组(12)', 'group', 430), true);
+  assert.equal(matchesOpenChatTitle('项目组(430)', '项目组(12)', 'group', 430), false);
+  assert.equal(matchesOpenChatTitle('项目组(12)(430)', '项目组(12)', 'group', null), false);
+  assert.equal(matchesOpenChatTitle('项目组(12)(430)', '项目组(12)', 'group', 429), false);
+  assert.equal(matchesOpenChatTitle('项目组(12)(430)', '项目组(12)', 'contact', 430), false);
+  assert.equal(matchesOpenChatTitle('项目组\u200b(12)(430)', '项目组(12)', 'group', 430), false);
+});
+
+test('open chat through MCP returns a digest only for a unique match and verified title', async () => {
+  const fp = makeTestFingerprint();
+  const row = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
+  let mode: 'one' | 'many' | 'zero' | 'wrong-title' | 'human' = 'one';
+  let clicks = 0;
+  let viewers = 0;
+  const srv = await buildMockMcpServer({
+    allowWrite: true, allowDbRead: true, allowAutoSend: false,
+    withInputLock: async (_inst, work) => work(), activeVncViewerCount: () => viewers,
+    getControlLock: () => ({ active: false, holder: null, ageMs: null }),
+    openChatDeps: {
+      lookup: async () => ({ ok: true, name: '项目组 3群', kind: 'group', member_count: 430 }),
+      search: async () => ({ main: fp.wechatWindow.id, id: '444', display: ':1',
+        rect: { x: 73, y: 72, width: 425, height: 162 }, png: makeTestPng(425, 162) }),
+      click: async (_inst, _popup, point) => { assert.deepEqual(point, { x: 97, y: 125 }); clicks++; },
+      dismiss: async () => {}, capture: async () => fp,
+      ocr: async (png, crop) => {
+        if (crop) {
+          assert.deepEqual(crop, { x: 48, y: 109, width: 377, height: 32 });
+          if (mode === 'human') viewers = 1;
+          return [row('项目组3群', [7, 5, 90, 26])];
+        }
+        if (parsePngDimensions(png).width !== 425) return [row(mode === 'wrong-title' ? '项目组2群(430)' : '项目组3群(430)', [10, 5, 110, 21])];
+        const lines = [row('搜索网络结果', [30, 5, 112, 23])];
+        if (mode !== 'zero') lines.push(row('群聊', [9, 31, 38, 48]), row('项目组3群', [55, 115, 139, 135]));
+        if (mode === 'many') lines.push(row('项目组2群', [55, 63, 139, 83]));
+        return lines;
+      },
+    },
+  });
+  try {
+    for (const [sample, error] of [['one', null], ['many', 'ambiguous_chat'], ['zero', 'chat_not_found'],
+      ['wrong-title', 'opened_title_mismatch'], ['human', 'human_in_control']] as const) {
+      mode = sample;
+      const call = async (name: string, args: object) => {
+        const res = await rawHttp(`${srv.url}/mcp`, { method: 'POST', headers: MCP_HEADERS,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+        return JSON.parse(JSON.parse(res.body).result.content[0].text);
+      };
+      const before = clicks;
+      const started = await call('woc_open_chat', { instance_id: RUNNING_INST.id, username: '123@chatroom' });
+      assert.equal(started.state, 'running');
+      const status = await call('woc_open_chat_status', { instance_id: RUNNING_INST.id, job_id: started.job_id });
+      assert.equal(status.state, error ? 'failed' : 'opened', JSON.stringify(status));
+      assert.equal(status.error ?? null, error);
+      assert.equal(status.header_digest, error ? undefined : fp.headerDigest);
+      assert.equal(clicks - before, sample === 'one' || sample === 'wrong-title' ? 1 : 0);
     }
   } finally {
     await srv.close();
@@ -2811,6 +2874,7 @@ test('detectPaneFromStrip finds the list/chat separator from a vertical edge', (
     for (let c = 41; c < w; c++) gray[r * w + c] = 250;
   }
   const hit = detectPaneFromStrip(gray, w, h, 1000);
+  assert.deepEqual(detectPaneFromStrip(gray, w, h, 1000, 800), hit);
   assert.deepEqual(hit, { x: 1041, confidence: 1 });
 
   const uniform = Buffer.alloc(w * h, 240);

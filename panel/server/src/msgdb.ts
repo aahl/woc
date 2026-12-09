@@ -445,3 +445,11 @@ export async function msgdbQuery(
 ): Promise<MsgdbResult> {
   return normalize(await runMsgdb(inst, [command, ...args]));
 }
+
+export async function msgdbOpenChatTarget(inst: Instance, username: string): Promise<MsgdbResult> {
+  const result = normalize(await runMsgdb(inst, ['open-chat-target', '--', username]));
+  if (result.error === 'msgdb_bad_output' && /invalid choice: 'open-chat-target'/.test(result.message ?? '')) {
+    return { ok: false, error: 'msgdb_tools_missing', message: '请升级实例镜像以使用打开会话工具' };
+  }
+  return result;
+}
