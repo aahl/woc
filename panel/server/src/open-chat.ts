@@ -23,20 +23,19 @@ export function matchesOpenChatTitle(title: string, name: string, kind: ChatKind
     (seen === `${wanted}(${count})` || seen === `${wanted}（${count}）`)));
 }
 
-export function visibleChatCandidates(lines: OcrLine[], height: number) {
+function visibleChatCandidates(lines: OcrLine[], height: number, kind: ChatKind) {
   const headers = lines.filter((r) => r.box[0] < 45 && r.score >= .9 && Object.hasOwn(sections, r.text))
     .sort((a, b) => a.box[1] - b.box[1]);
-  const candidates: { kind: ChatKind; box: OcrLine['box'] }[] = [];
+  const candidates: OcrLine['box'][] = [];
   for (const [i, header] of headers.entries()) {
-    const kind = sections[header.text];
-    if (!kind) continue;
+    if (sections[header.text] !== kind) continue;
     const end = headers[i + 1]?.box[1] ?? height;
     let count = 0;
     for (const row of lines) {
       const [x, y, , bottom] = row.box;
       if (x < avatarWidth || x > 100 || y < header.box[3] || y >= end || /^(?:包含|微信号[:：])/.test(row.text)) continue;
       if (row.score < .8 || bottom + 5 >= end) return null;
-      candidates.push({ kind, box: row.box });
+      candidates.push(row.box);
       count++;
     }
     if (count === 0) return null;
@@ -102,12 +101,10 @@ export async function openChat(inst: Instance, username: string, deps: OpenChatD
       const { width, height } = popup.rect;
       const dims = parsePngDimensions(popup.png);
       if (dims.width !== width || dims.height !== height) return failure('search_popup_unverified');
-      const candidates = visibleChatCandidates(await deps.ocr(popup.png), height);
+      const candidates = visibleChatCandidates(await deps.ocr(popup.png), height, kind);
       if (!candidates) return failure('search_results_unverified');
       if (candidates.length !== 1) return failure(candidates.length ? 'ambiguous_chat' : 'chat_not_found');
-      const [candidate] = candidates;
-      if (candidate.kind !== kind) return failure('chat_type_mismatch');
-      const [left, top, right, bottom] = candidate.box;
+      const [[left, top, right, bottom]] = candidates;
       if (right > width || right <= left || bottom <= top) return failure('search_results_unverified');
       const y = Math.max(0, top - 6);
       const lines = await deps.ocr(popup.png, { x: avatarWidth, y, width: width - avatarWidth, height: Math.min(height, bottom + 6) - y });

@@ -205,15 +205,17 @@ def main() -> int:
     with sqlite3.connect(root / "plain/wxid_test/contact/contact.db") as con:
         con.execute("INSERT INTO contact VALUES (?, '', ?, '', 1)", ("wxid_collision", "阿\u3000A"))
         con.execute("UPDATE chat_room SET ext_buffer=NULL WHERE username=?", (GROUP,))
-    for username, code in [(DIRECT, "db_name_collision"), ("wxid_missing", "chat_not_found")]:
-        try:
-            reader.open_chat_target(username)
-        except query.QueryError as exc:
-            assert exc.code == code, exc.code
-        else:
-            raise AssertionError(f"expected {code}")
+    # Duplicate display names in the database don't decide what the live search shows.
+    assert reader.open_chat_target(DIRECT) == {"name": "阿A", "kind": "contact", "member_count": None}
+    assert reader.open_chat_target("wxid_collision")["name"] == "阿\u3000A"
+    try:
+        reader.open_chat_target("wxid_missing")
+    except query.QueryError as exc:
+        assert exc.code == "chat_not_found", exc.code
+    else:
+        raise AssertionError("expected chat_not_found")
     assert reader.open_chat_target(GROUP)["member_count"] is None  # 不得回退到发言人数
-    print("8. 打开会话：按 username 精确查询、同名拒绝、非降级成员数 ✓")
+    print("8. 打开会话：按 username 精确查询、同名由界面判断、非降级成员数 ✓")
 
     reader.close()
     print("全部通过")

@@ -222,13 +222,6 @@ class Reader:
         spaces = str.maketrans("", "", " \u00a0\u3000")
         if not name.translate(spaces) or len(name) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise QueryError("chat_name_unavailable", "会话没有可搜索的显示名")
-        collision = con.execute(
-            "SELECT 1 FROM contact WHERE username<>? AND "
-            "replace(replace(replace(coalesce(nullif(remark,''),nullif(nick_name,''),alias,''), ' ', ''), char(160), ''), char(12288), '')=? LIMIT 1",
-            (username, name.translate(spaces)),
-        ).fetchone()
-        if collision:
-            raise QueryError("db_name_collision", "去空格后存在同名联系人或群聊")
         group = username.endswith("@chatroom")
         count = None
         if group:

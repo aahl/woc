@@ -1054,6 +1054,50 @@ test('open chat through MCP returns a digest only for a unique match and verifie
   }
 });
 
+test('open chat counts only visible candidates of the target type before matching names', async () => {
+  const fp = makeTestFingerprint();
+  const handlers = testChat(async () => fp);
+  const contactHeader = ocrRow('联系人', [7, 3, 50, 27]);
+  const contact = ocrRow('测试联系人', [53, 54, 95, 71]);
+  const groupHeader = ocrRow('群聊', [8, 103, 39, 122]);
+  const group = ocrRow('测试群', [52, 138, 115, 159]);
+  const anotherGroup = ocrRow('其他群', [50, 204, 110, 221]);
+  const chatHistory = ocrRow('聊天记录', [10, 363, 62, 379]);
+  let kind: 'contact' | 'group' = 'contact';
+  let rows: OcrLine[] = [];
+  const clicks: { x: number; y: number }[] = [];
+  handlers.lookup = async () => ({ ok: true, kind, name: kind === 'contact' ? '测试联系人' : '测试群' });
+  handlers.search = async () => ({ main: fp.wechatWindow.id, id: '444', display: ':1',
+    rect: { x: 73, y: 72, width: 425, height: 400 }, png: makeTestPng(425, 400) });
+  handlers.ocr = async (png, crop) => !crop && parsePngDimensions(png).width === 425 ? rows
+    : [ocrRow(kind === 'contact' ? '测试联系人' : '测试群', [5, 5, 65, 21])];
+  handlers.click = async (_inst, _popup, point) => { clicks.push(point); };
+  const srv = await buildMockMcpServer(queueDeps(handlers));
+  try {
+    for (const sample of [
+      { kind: 'contact', rows: [contactHeader, contact, groupHeader, group, anotherGroup, chatHistory], point: { x: 74, y: 62 } },
+      { kind: 'group', rows: [contactHeader, contact, groupHeader, group, chatHistory], point: { x: 83, y: 148 } },
+      { kind: 'contact', rows: [groupHeader, group, chatHistory], error: 'chat_not_found' },
+      { kind: 'contact', rows: [contactHeader, contact, ocrRow('Another', [53, 78, 95, 94]), groupHeader, group], error: 'ambiguous_chat' },
+    ] as const) {
+      kind = sample.kind;
+      rows = [...sample.rows];
+      const before = clicks.length;
+      const job = await mcpCall(srv.url, 'woc_open_chat', { ...queueInstance, username: 'test-target' });
+      const result = await waitForJob(srv.url, job.job_id);
+      if ('point' in sample) {
+        assert.equal(result.state, 'opened');
+        assert.deepEqual(clicks.slice(before), [sample.point]);
+      } else {
+        assert.equal(result.error, sample.error);
+        assert.equal(clicks.length, before);
+      }
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
 test('write click/scroll validate native coordinates, reject human control and block direct Send', async () => {
   let liveDisplayW = 1836;
   let liveDisplayH = 884;
