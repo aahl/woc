@@ -11,7 +11,7 @@ import struct
 import time
 from pathlib import Path
 
-from msgdb import crypto, store, wal
+from msgdb import accounts as accounts_mod, crypto, store, wal
 
 MIB = 1024 * 1024
 WANTED_EXACT = {"session/session.db", "contact/contact.db", "message/message_resource.db"}
@@ -66,8 +66,10 @@ def sync(
 ) -> dict:
     accounts = discover_accounts(files)
     if account is not None:
-        if account not in accounts:
-            raise store.StoreError("account_not_found", f"账号 {account} 不存在")
+        try:
+            account = accounts_mod.resolve_account(account, accounts)
+        except accounts_mod.AccountLookupError as exc:
+            raise store.StoreError(exc.code, exc.message) from None
         accounts = [account]
 
     store.ensure_dirs(root)

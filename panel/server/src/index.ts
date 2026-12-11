@@ -24,6 +24,7 @@ import {
   listInstances,
   findInstance,
   setInstanceMemLimits,
+  setInstanceWxid,
   userInstances,
   userCanAccess,
   createInstance,
@@ -128,7 +129,7 @@ import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdat
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
-import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, fileStreamFromContainer } from './msgdb.js';
+import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
 import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
   captureInstanceScreenshot,
@@ -770,6 +771,50 @@ app.put('/api/admin/instances/:id/mem-limits', async (req, reply) => {
     return { instance: pub };
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '阈值不合法' });
+  }
+});
+
+// 账号探测（仅管理员）：列出实例里的数据账号、登录记录、缓存，只 stat，不解密。
+app.get('/api/admin/instances/:id/agent/accounts', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  return { probe };
+});
+
+// 绑定/清除智能体使用的账号（仅管理员）：wxid 是不带目录后缀的微信账号。
+// 绑定前必须能在探测结果里唯一定位到；清除传 wxid=null。
+app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const body = (req.body as any) ?? {};
+  if (body.wxid === null) {
+    try {
+      return { instance: setInstanceWxid(inst.id, null) };
+    } catch (e: any) {
+      return reply.code(400).send({ error: e?.message || '清除账号失败' });
+    }
+  }
+  if (typeof body.wxid !== 'string' || !body.wxid.trim()) {
+    return reply.code(400).send({ error: 'wxid 必填；清除请传 null' });
+  }
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  const wxid = body.wxid.trim();
+  const matches = (probe.data_accounts ?? []).filter((a) => a.wxid === wxid);
+  if (matches.length === 0) {
+    return reply.code(400).send({ error: 'account_not_found', message: '探测结果里没有这个 wxid' });
+  }
+  if (matches.length > 1) {
+    return reply.code(400).send({ error: 'account_ambiguous', message: '同一个 wxid 对应多个数据目录，先清理历史目录' });
+  }
+  try {
+    return { instance: setInstanceWxid(inst.id, wxid), probe };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '绑定账号失败' });
   }
 });
 

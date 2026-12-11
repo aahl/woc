@@ -20,6 +20,27 @@ def wxid_of(account: str) -> str:
     return ACCOUNT_SUFFIX_RE.sub("", account)
 
 
+class AccountLookupError(Exception):
+    """账号解析失败：code 为 account_not_found / account_ambiguous。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def resolve_account(value: str, accounts: list[str]) -> str:
+    """把 wxid 或目录名解析成实际目录名；歧义或找不到抛 AccountLookupError。"""
+    if value in accounts:
+        return value
+    matches = [name for name in accounts if wxid_of(name) == value]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise AccountLookupError("account_ambiguous", f"账号 {value} 对应多个目录：{', '.join(matches)}")
+    raise AccountLookupError("account_not_found", f"账号 {value} 没有缓存")
+
+
 def _newest_db(db_storage: Path) -> tuple[int, int]:
     """(最新 .db 的 mtime, 全部 .db 总字节)。只 stat，不打开。"""
     newest = 0

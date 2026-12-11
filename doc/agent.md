@@ -102,6 +102,8 @@ token claims = { v:1, sid, gen, exp }
 - `tools/list`、`tools/call`、`initialize.instructions` 使用同一份权限投影。
 - `initialize.instructions` 按 token 分叉：全局 token 保留“发送前要用户批准”；agent token 明确“只发本会话、直接入队、不要请求人工批准”。
 - TTL 覆盖会话最长寿命（默认 8 小时 > 6 小时回收）；立即作废靠 `gen`，不等过期。
+- `job_id` 归属用 `SessionRecord` 的内存集合：`queue_send` 受理后登记；`status/cancel/resume` 只能操作自己登记过的任务，别人的一律 `job_not_found`；`request_id` 撞到别的会话已有任务时返回 `request_id_conflict`，不认领。
+- `SessionRecord` 只在内存：面板重启后旧 token 全部失效（fail-closed）；agent 容器本来也会被清掉重建。
 
 ### 4.3 `queue_resume` 的边界
 
@@ -184,6 +186,8 @@ token claims = { v:1, sid, gen, exp }
 | 0 | 状态 `no_account`，不启用；总开关不可用 |
 | 1 | 自动绑定，不弹窗 |
 | >1 | 列出候选（wxid、昵称、最近写入、库大小、是否在 `login` 里），推荐 mtime 最新的一个，**必须人工确认**；时间并列不猜 |
+
+后端接口：`GET /api/admin/instances/:id/agent/accounts` 返回探测结果；`PUT /api/admin/instances/:id/agent/account`，body `{wxid}` 绑定、`{wxid:null}` 清除。绑定值存实例元数据的 `wxid`（不带目录后缀）；`msgdb watch` 和媒体定位默认带上它。
 
 运行期检测（仅绑定后）：
 

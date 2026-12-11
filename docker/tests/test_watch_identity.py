@@ -182,6 +182,11 @@ def main() -> int:
     assert ms[0]["mention_self"] is False, "@AnBot2 不应命中"
     assert ms[1]["mention_self"] is True
     print("7. 昵称回退有边界 ✓")
+
+    # 8) 用不带后缀的 wxid 也能找到账号目录
+    by_wxid = watch.collect(root7, files7, [(GROUP, 0)], "wxid_self", do_sync=False)
+    assert [m["local_id"] for m in by_wxid["messages"]] == [1, 2]
+    print("8. wxid 解析到目录 ✓")
     return 0
 
 

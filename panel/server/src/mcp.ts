@@ -11,6 +11,7 @@ import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
 import { msgdbStatus, msgdbQuery, msgdbMediaLocate, type MsgdbResult } from './msgdb.js';
 import { signMediaId } from './media-handle.js';
+import { AgentSessions, bearerValue, type AgentScope } from './agent-token.js';
 import type { ClipboardTextResult, RuntimeState, TransferFile, WechatStatus } from './docker.js';
 import {
   compareSessionFingerprints,
@@ -173,6 +174,8 @@ export interface McpDeps {
   authToken?: string;
   /** 签媒体句柄用的密钥（默认取 authToken；面板部署里两者同源）。 */
   mcpToken?: string;
+  /** 会话级 scoped token 注册表；不传时由 registerMcp 内部创建。 */
+  agentSessions?: AgentSessions;
   allowWrite?: boolean;
   allowDbRead?: boolean;
   allowedHosts: string[];
@@ -904,6 +907,21 @@ export function verifyBearerToken(authHeader: string | undefined, expectedToken:
   return timingSafeEqual(providedHash, expectedHash);
 }
 
+// 会话级 token 的队列响应：只保留自己的任务信息，抹掉别的会话的卡住项和排队位置。
+export function redactScopedJobView(view: any): any {
+  if (!view || typeof view !== 'object' || view.ok !== true) return view;
+  const own = typeof view.job_id === 'string' && view.blocked_job_id === view.job_id;
+  const out: Record<string, unknown> = {
+    ...view,
+    blocked_job_id: own ? view.blocked_job_id : null,
+    paused: own,
+  };
+  delete out.position;
+  delete out.wait_reason;
+  delete out.retry_after_ms;
+  return out;
+}
+
 // 媒体下载 URL 的对外 origin：优先显式 WOC_PUBLIC_URL（反代/隧道把 Host 改写成内部地址时必须配），
 // 否则按本次请求推导（trustProxy 已开，req.protocol/hostname 会读 X-Forwarded-Proto/Host）。
 // 只用于拼返回给调用方的链接，不参与鉴权；Host 含可疑字符时放弃，退回相对路径。
@@ -1429,11 +1447,41 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
     ? 'MCP server for WechatOnCloud with write tools enabled. Queue tools open WeChat conversations by username and may send without human review; obtain explicit user approval before enqueuing a send. Poll woc_queue_status for outcomes. Do not retry blocked or uncertain sends. Always check fresh screenshots before clicking. Stopped instances are never started.'
     : 'Read-only MCP server for WechatOnCloud (WOC). Never assumes stopped instances can be started; check runtime state first.';
 
-  const callTool = async (toolName: string, rawArgs: unknown, origin?: string): Promise<ToolResult> => {
+  const scopeError = (error: string, detail?: string) =>
+    jsonTextResult({ ok: false, error, ...(detail ? { detail } : {}) }, true);
+
+  // 会话级 token：工具白名单、实例/账号/会话强制绑定；越界一律拒绝。
+  const checkScope = (scope: AgentScope, toolName: string, args: Record<string, unknown>): ToolResult | null => {
+    if (!scope.tools.has(toolName)) {
+      return scopeError('tool_forbidden', `tool is not available in ${scope.mode} mode`);
+    }
+    if (args.instance_id !== scope.instance) {
+      return scopeError('scope_violation', 'instance_id does not match token');
+    }
+    if (typeof args.account === 'string' && args.account !== scope.wxid) {
+      return scopeError('scope_violation', 'account does not match token');
+    }
+    const readTools = toolName === 'woc_get_messages' || toolName === 'woc_search_messages' ||
+      toolName === 'woc_get_chat_members' || toolName === 'woc_get_media';
+    if (readTools) {
+      if (args.chat !== scope.chat) {
+        return scopeError('scope_violation', 'chat does not match token');
+      }
+      // 服务端强制使用绑定的 wxid，不接受客户端自填
+      args.account = scope.wxid;
+    }
+    return null;
+  };
+
+  const callTool = async (toolName: string, rawArgs: unknown, origin?: string, scope?: AgentScope): Promise<ToolResult> => {
     const args: Record<string, unknown> =
       rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
         ? (rawArgs as Record<string, unknown>)
         : {};
+    if (scope) {
+      const denied = checkScope(scope, toolName, args);
+      if (denied) return denied;
+    }
     const t0 = state.now();
     let logInstanceId = '-';
 
@@ -1451,6 +1499,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
       }
       const chat = typeof args.chat === 'string' && args.chat.trim() ? args.chat.trim() : '';
       const localId = typeof args.local_id === 'number' ? Math.floor(args.local_id) : 0;
+      const account = typeof args.account === 'string' && args.account.trim() ? args.account.trim() : undefined;
       if (!chat || !localId) {
         return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'chat and local_id are required' }, true);
       }
@@ -1458,7 +1507,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
         log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=rate_limited`);
         return jsonTextResult({ ok: false, error: 'rate_limited', instance_id: id }, true);
       }
-      const meta = await msgdbMediaLocate(inst, chat, localId);
+      const meta = await msgdbMediaLocate(inst, chat, localId, account);
       if (!meta.ok) {
         log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=${meta.error}`);
         return jsonTextResult({ ok: false, error: meta.error || 'media_failed', message: meta.message }, true);
@@ -1510,12 +1559,39 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
             if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value)) throw new Error(`invalid_argument: invalid ${key}`);
             return value;
           };
-          if (toolName === 'woc_queue_status') return jsonTextResult(queue.status(id, args.job_id === undefined ? undefined : idArg('job_id')));
-          if (toolName === 'woc_queue_cancel') return jsonTextResult(queue.cancel(id, idArg('job_id')));
+          if (toolName === 'woc_queue_status') {
+            const jobId = args.job_id === undefined ? undefined : idArg('job_id');
+            if (scope) {
+              if (!jobId) return jsonTextResult({ ok: false, error: 'job_id_required' }, true);
+              if (!scope.ownsJob(jobId)) return jsonTextResult({ ok: false, error: 'job_not_found' }, true);
+            }
+            const view = queue.status(id, jobId);
+            return jsonTextResult(scope ? redactScopedJobView(view) : view);
+          }
+          if (toolName === 'woc_queue_cancel') {
+            const jobId = idArg('job_id');
+            if (scope && !scope.ownsJob(jobId)) return jsonTextResult({ ok: false, error: 'job_not_found' }, true);
+            const view = queue.cancel(id, jobId);
+            return jsonTextResult(scope ? redactScopedJobView(view) : view);
+          }
           if (toolName === 'woc_queue_resume') {
             const blockedJobId = idArg('blocked_job_id');
+            if (scope) {
+              if (!scope.ownsJob(blockedJobId)) return jsonTextResult({ ok: false, error: 'job_not_found' }, true);
+              const view = queue.jobStatus(id, blockedJobId);
+              if (!view.ok) return jsonTextResult(view, true);
+              if (view.state !== 'blocked' || view.dispatched !== 'no' || view.error !== 'human_in_control' ||
+                  view.paused !== true || view.blocked_job_id !== blockedJobId) {
+                return jsonTextResult({
+                  ok: false,
+                  error: 'resume_forbidden',
+                  message: 'agent may only resume human_in_control with dispatched=no',
+                }, true);
+              }
+            }
             const human = humanInControl(inst);
-            return jsonTextResult(human ?? queue.resume(id, blockedJobId));
+            const resumed = human ?? queue.resume(id, blockedJobId);
+            return jsonTextResult(scope ? redactScopedJobView(resumed) : resumed);
           }
 
           const username = args.username;
@@ -1527,6 +1603,14 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
           const kind = toolName === 'woc_open_chat' ? 'open' : args.kind;
           if (kind !== 'text' && kind !== 'image' && kind !== 'video' && toolName !== 'woc_open_chat') {
             throw new Error('invalid_argument: kind must be text, image, or video');
+          }
+          if (scope) {
+            if (username !== scope.chat) {
+              return jsonTextResult({ ok: false, error: 'scope_violation', detail: 'username does not match token' }, true);
+            }
+            if (toolName === 'woc_queue_send' && kind !== 'text') {
+              return jsonTextResult({ ok: false, error: 'tool_forbidden', detail: 'scoped agent can only send text' }, true);
+            }
           }
           const payloadKeys = kind === 'open' ? [] : kind === 'text' ? ['kind', 'text'] :
             kind === 'image' ? ['kind', 'mime_type', 'image_base64'] : ['kind', 'path', 'file_token'];
@@ -1571,7 +1655,14 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
             }
             return { ok: true, run: queueExecution(id, username, operation, chat!, toolName) };
           });
-          return jsonTextResult(result, !result.ok);
+          if (scope && result.ok) {
+            // request_id 去重是实例级的：撞到别的会话已有任务时不能把它认领过来
+            if (result.duplicate && !scope.ownsJob(result.job_id)) {
+              return jsonTextResult({ ok: false, error: 'request_id_conflict' }, true);
+            }
+            scope.rememberJob(result.job_id);
+          }
+          return jsonTextResult(scope ? redactScopedJobView(result) : result, !result.ok);
         }
         case 'woc_health': {
           const instances = deps.listInstances();
@@ -2542,10 +2633,17 @@ export function parseEditorMaxDiffEnv(raw: string | undefined): number | undefin
   return n <= MAX_EDITOR_MAX_DIFF_PIXELS ? n : 'invalid';
 }
 
+function agentInstructions(scope: AgentScope): string {
+  const sending = scope.mode === 'auto'
+    ? 'woc_queue_send may enqueue directly without human approval; send at most one message per turn. queued or running means not sent yet; do not retry blocked or uncertain jobs.'
+    : 'Observe mode: send tools are not available. Put the suggested reply in your final message.';
+  return `Scoped MCP server for WechatOnCloud. This token is bound to instance ${scope.instance}, account ${scope.wxid}, chat ${scope.chat}. Read only this chat; never access other chats, accounts or instances. ${sending}`;
+}
+
 export function registerMcp(
   app: FastifyInstance,
   deps: McpDeps,
-): { enabled: boolean; allowWrite: boolean; allowDbRead: boolean } {
+): { enabled: boolean; allowWrite: boolean; allowDbRead: boolean; agentSessions: AgentSessions | null } {
   const token = (deps.authToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
   const allowWrite = deps.allowWrite !== undefined ? deps.allowWrite === true : process.env.MCP_ALLOW_WRITE === '1';
   const allowDbRead = deps.allowDbRead !== undefined ? deps.allowDbRead === true : process.env.MCP_ALLOW_DB_READ === '1';
@@ -2555,10 +2653,11 @@ export function registerMcp(
 
   if (!token) {
     log('[mcp] disabled (MCP_AUTH_TOKEN not set)');
-    return { enabled: false, allowWrite: false, allowDbRead: false };
+    return { enabled: false, allowWrite: false, allowDbRead: false, agentSessions: null };
   }
 
   const now = deps.now ?? (() => Date.now());
+  const agentSessions = deps.agentSessions ?? new AgentSessions(token, now);
   const envEditorMax = parseEditorMaxDiffEnv(process.env.MCP_EDITOR_MAX_DIFF_PIXELS);
   if (envEditorMax === 'invalid') {
     log(`[mcp] ignoring invalid MCP_EDITOR_MAX_DIFF_PIXELS (expected integer 0..${MAX_EDITOR_MAX_DIFF_PIXELS}); using default ${DEFAULT_EDITOR_MAX_DIFF_PIXELS}`);
@@ -2606,9 +2705,15 @@ export function registerMcp(
     const authHeader = Array.isArray(req.headers.authorization)
       ? req.headers.authorization[0]
       : req.headers.authorization;
+    // 全局 MCP_AUTH_TOKEN 仍是全权；否则尝试会话级 scoped token。
+    let scope: AgentScope | null = null;
     if (!verifyBearerToken(authHeader, token)) {
-      reply.header('WWW-Authenticate', 'Bearer');
-      return reply.code(401).send({ error: 'Unauthorized' });
+      const raw = bearerValue(authHeader);
+      scope = raw ? agentSessions.verify(raw) : null;
+      if (!scope) {
+        reply.header('WWW-Authenticate', 'Bearer');
+        return reply.code(401).send({ error: 'Unauthorized' });
+      }
     }
 
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -2642,7 +2747,7 @@ export function registerMcp(
             protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_PROTOCOL_VERSIONS[0],
             capabilities: { tools: {} },
             serverInfo: { name: 'woc-panel-mcp', version: deps.panelVersion || 'dev' },
-            instructions: runner.instructions,
+            instructions: scope ? agentInstructions(scope) : runner.instructions,
           };
           break;
         }
@@ -2650,12 +2755,12 @@ export function registerMcp(
           result = {};
           break;
         case 'tools/list':
-          result = { tools: runner.tools };
+          result = { tools: scope ? runner.tools.filter((t) => scope!.tools.has(t.name)) : runner.tools };
           break;
         case 'tools/call': {
           const name = msg.params?.name;
           if (typeof name !== 'string' || !name) return rpcError(-32602, 'Invalid params: name is required');
-          result = await runner.callTool(name, msg.params?.arguments, mediaOrigin(mediaPublicUrl, req));
+          result = await runner.callTool(name, msg.params?.arguments, mediaOrigin(mediaPublicUrl, req), scope ?? undefined);
           break;
         }
         default:
@@ -2673,5 +2778,5 @@ export function registerMcp(
       (allowWrite ? `, editorMaxDiffPixels=${editorMaxDiffPixels}` : '') +
       ')',
   );
-  return { enabled: true, allowWrite, allowDbRead };
+  return { enabled: true, allowWrite, allowDbRead, agentSessions };
 }

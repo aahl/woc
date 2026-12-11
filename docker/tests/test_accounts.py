@@ -95,6 +95,21 @@ def main() -> int:
         tie = accounts.probe_accounts(root, files)
         assert tie["guess"] == {"account": None, "reason": "ambiguous"}
         print("5. 时间并列：不猜，等人选 ✓")
+
+        # 6) wxid 和目录名互相解析
+        assert accounts.resolve_account("wxid_a", ["wxid_a_1111"]) == "wxid_a_1111"
+        assert accounts.resolve_account("wxid_a_1111", ["wxid_a_1111"]) == "wxid_a_1111"
+        try:
+            accounts.resolve_account("wxid_z", ["wxid_a_1111"])
+            assert False, "missing account should raise"
+        except accounts.AccountLookupError as exc:
+            assert exc.code == "account_not_found"
+        try:
+            accounts.resolve_account("wxid_a", ["wxid_a_1111", "wxid_a_2222"])
+            assert False, "ambiguous account should raise"
+        except accounts.AccountLookupError as exc:
+            assert exc.code == "account_ambiguous"
+        print("6. wxid ↔ 目录解析，歧义拒绝 ✓")
         return 0
     finally:
         shutil.rmtree(root, ignore_errors=True)

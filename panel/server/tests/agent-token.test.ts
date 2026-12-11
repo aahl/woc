@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { AgentSessions, AUTO_TOOLS, OBSERVE_TOOLS } from '../src/agent-token.js';
+
+test('agent token: observe/auto caps, bump, revoke and expiry', () => {
+  let now = 1_700_000_000_000;
+  const sessions = new AgentSessions('secret', () => now);
+  const observe = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'observe' });
+
+  const scope = sessions.verify(observe.token);
+  assert.ok(scope);
+  assert.equal(scope.instance, 'inst1');
+  assert.equal(scope.wxid, 'wxid_a');
+  assert.equal(scope.chat, 'a@chatroom');
+  assert.deepEqual([...scope.tools].sort(), [...OBSERVE_TOOLS].sort());
+  assert.equal(scope.tools.has('woc_queue_send'), false);
+
+  const auto = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto' });
+  const autoScope = sessions.verify(auto.token);
+  assert.deepEqual([...autoScope!.tools].sort(), [...AUTO_TOOLS].sort());
+
+  // bump：旧 token 立即失效，新 token 的 gen 变了
+  assert.equal(sessions.bump(observe.scope.sid), true);
+  assert.equal(sessions.verify(observe.token), null);
+  const fresh = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'observe' });
+
+  // 篡改 payload / 签名都被拒绝
+  const parts = fresh.token.split('.');
+  assert.equal(sessions.verify(`${parts[0]}.${parts[1]}x.${parts[2]}`), null);
+  assert.equal(sessions.verify(`${parts[0]}.${parts[1]}.${parts[2]}x`), null);
+
+  // revoke 是终态：再 bump 也不能复活
+  assert.equal(sessions.revoke(fresh.scope.sid), true);
+  assert.equal(sessions.verify(fresh.token), null);
+  assert.equal(sessions.bump(fresh.scope.sid), false);
+  assert.equal(sessions.setMode(fresh.scope.sid, 'auto'), false);
+
+  // 过期
+  const expiring = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto', ttlMs: 1000 });
+  assert.ok(sessions.verify(expiring.token));
+  now += 1001;
+  assert.equal(sessions.verify(expiring.token), null);
+});
+
+test('agent token: job ownership is per session', () => {
+  const sessions = new AgentSessions('secret');
+  const a = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto' });
+  const b = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'b@chatroom', mode: 'auto' });
+
+  const scopeA = sessions.verify(a.token)!;
+  assert.equal(scopeA.ownsJob('job1'), false);
+  scopeA.rememberJob('job1');
+  assert.equal(scopeA.ownsJob('job1'), true);
+
+  const scopeB = sessions.verify(b.token)!;
+  assert.equal(scopeB.ownsJob('job1'), false);
+});

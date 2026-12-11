@@ -90,12 +90,15 @@ export class OperationQueue {
     return this.view(job);
   }
 
-  status(instanceId: string, jobId?: string) {
+  jobStatus(instanceId: string, jobId: string): JobView | QueueError {
     this.expire();
-    if (jobId !== undefined) {
-      const job = this.jobs.get(jobId);
-      return job?.instance_id === instanceId ? this.view(job) : this.notFound();
-    }
+    const job = this.jobs.get(jobId);
+    return job?.instance_id === instanceId ? this.view(job) : this.notFound();
+  }
+
+  status(instanceId: string, jobId?: string) {
+    if (jobId !== undefined) return this.jobStatus(instanceId, jobId);
+    this.expire();
     const queue = this.instances.get(instanceId);
     return { ok: true, instance_id: instanceId, ...this.queueStatus(queue),
       blocked_reason: queue?.blocked?.status.state === 'blocked' ? queue.blocked.status.error : null,

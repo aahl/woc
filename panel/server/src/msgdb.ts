@@ -358,8 +358,11 @@ export interface MediaLocate {
 }
 
 /** 媒体定位：实例侧解映射 + （图片）V2 解码落 tmp；返回面板要的元信息与容器内路径。 */
-export async function msgdbMediaLocate(inst: Instance, chat: string, localId: number): Promise<MediaLocate> {
-  const res = await runMsgdb(inst, ['media', 'locate', '--chat', chat, '--local-id', String(localId)], 30000);
+export async function msgdbMediaLocate(inst: Instance, chat: string, localId: number, account?: string): Promise<MediaLocate> {
+  const args = ['media', 'locate', '--chat', chat, '--local-id', String(localId)];
+  const acct = account ?? inst.wxid;
+  if (acct) args.push('--account', acct);
+  const res = await runMsgdb(inst, args, 30000);
   return res as MediaLocate;
 }
 
@@ -427,7 +430,25 @@ export async function msgdbWatch(
   chats: { chat: string; since: number }[],
 ): Promise<WatchResult> {
   const args = ['watch', ...chats.flatMap((c) => ['--chat', `${c.chat}:${c.since}`])];
+  // 绑定账号后始终显式指定，历史账号目录再多也不会让事件流停在 account_required
+  if (inst.wxid) args.push('--account', inst.wxid);
   return normalize(await runMsgdb(inst, args, 15000)) as WatchResult;
+}
+
+export interface AccountsResult extends MsgdbResult {
+  data_accounts?: Array<{
+    account: string; wxid: string; db_storage_mtime: number; newest_db_mtime: number;
+    db_bytes: number; shards: number; session: boolean; contact: boolean; login: boolean;
+  }>;
+  login_accounts?: Array<{ wxid: string; dir_mtime: number; key_mtime: number | null; key_bytes: number | null; wal_bytes: number }>;
+  cache_accounts?: string[];
+  guess?: { account: string | null; reason: string };
+  needs_choice?: boolean;
+}
+
+/** 账号探测：只 stat 实例里的目录，不解密、不读文件内容。 */
+export async function msgdbAccounts(inst: Instance): Promise<AccountsResult> {
+  return normalize(await runMsgdb(inst, ['accounts'])) as AccountsResult;
 }
 
 /** 事件流 chat=* 用：列出缓存里的会话 username。 */

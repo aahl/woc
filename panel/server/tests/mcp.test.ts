@@ -43,6 +43,7 @@ import {
   MCP_TOOLS,
   MCP_WRITE_TOOLS,
   parseEditorMaxDiffEnv,
+  redactScopedJobView,
   registerMcp,
   verifyBearerToken,
   type McpDeps,
@@ -341,7 +342,7 @@ async function buildMockMcpServer(overrides: Partial<McpDeps> = {}) {
     ...overrides,
   };
 
-  registerMcp(app, deps);
+  const mcp = registerMcp(app, deps);
   app.setNotFoundHandler((req, reply) => {
     const url = req.raw.url || '';
     if (url.startsWith('/api') || url.startsWith('/desktop') || url === '/mcp' || url.startsWith('/mcp/') || url.startsWith('/mcp?')) {
@@ -356,6 +357,7 @@ async function buildMockMcpServer(overrides: Partial<McpDeps> = {}) {
     logs,
     called,
     getLastShotOpts: () => lastShotOpts,
+    agentSessions: mcp.agentSessions,
     close: () => app.close(),
   };
 }
@@ -1890,4 +1892,196 @@ test('detectPaneFromStrip finds the list/chat separator from a vertical edge', (
   const sparse = Buffer.alloc(w * h, 240);
   for (let r = 0; r < 5; r++) sparse[r * w + 70] = 150;
   assert.equal(detectPaneFromStrip(sparse, w, h, 0), null);
+});
+
+test('scoped job view hides other sessions and queue position', () => {
+  const foreign = {
+    ok: true,
+    job_id: 'a'.repeat(32),
+    blocked_job_id: 'b'.repeat(32),
+    paused: true,
+    position: 2,
+    wait_reason: 'rate_limited',
+    retry_after_ms: 3000,
+    state: 'queued',
+  };
+  const out = redactScopedJobView(foreign);
+  assert.equal(out.blocked_job_id, null);
+  assert.equal(out.paused, false);
+  assert.equal(out.position, undefined);
+  assert.equal(out.wait_reason, undefined);
+  assert.equal(out.retry_after_ms, undefined);
+
+  const own = redactScopedJobView({ ...foreign, blocked_job_id: foreign.job_id });
+  assert.equal(own.blocked_job_id, foreign.job_id);
+  assert.equal(own.paused, true);
+  assert.equal(own.position, undefined);
+});
+
+// ---------- 会话级 scoped token ----------
+
+function scopedHeaders(token: string): Record<string, string> {
+  return {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+}
+
+async function scopedRpc(url: string, token: string, method: string, params?: object) {
+  const res = await rawHttp(`${url}/mcp`, {
+    method: 'POST',
+    headers: scopedHeaders(token),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  return { status: res.status, body: res.body ? JSON.parse(res.body) : null };
+}
+
+async function scopedCall(url: string, token: string, name: string, args: object) {
+  const { status, body } = await scopedRpc(url, token, 'tools/call', { name, arguments: args });
+  assert.equal(status, 200, JSON.stringify(body));
+  return textBlock(body);
+}
+
+test('scoped observe token: tools filtered, params bound, gen bump revokes', async () => {
+  const srv = await buildMockMcpServer({ allowDbRead: true });
+  assert.ok(srv.agentSessions);
+  try {
+    const chat = 'test@chatroom';
+    const created = srv.agentSessions.create({
+      instance: RUNNING_INST.id,
+      wxid: 'wxid_self',
+      chat,
+      mode: 'observe',
+    });
+
+    const list = await scopedRpc(srv.url, created.token, 'tools/list');
+    assert.equal(list.status, 200);
+    const names = list.body.result.tools.map((t: any) => t.name);
+    for (const name of ['woc_get_messages', 'woc_search_messages', 'woc_get_chat_members', 'woc_get_media']) {
+      assert.ok(names.includes(name), `${name} should be visible`);
+    }
+    for (const name of ['woc_queue_send', 'woc_queue_status', 'woc_open_chat', 'woc_screenshot']) {
+      assert.equal(names.includes(name), false, `${name} must be hidden`);
+    }
+
+    const init = await scopedRpc(srv.url, created.token, 'initialize', { protocolVersion: 1 });
+    assert.match(init.body.result.instructions, /Observe mode/);
+    assert.ok(init.body.result.instructions.includes(chat));
+
+    const wrongChat = await scopedCall(srv.url, created.token, 'woc_get_messages', {
+      instance_id: RUNNING_INST.id,
+      chat: 'other@chatroom',
+    });
+    assert.equal(wrongChat.error, 'scope_violation');
+
+    const wrongAccount = await scopedCall(srv.url, created.token, 'woc_get_messages', {
+      instance_id: RUNNING_INST.id,
+      chat,
+      account: 'wxid_other',
+    });
+    assert.equal(wrongAccount.error, 'scope_violation');
+
+    const wrongInstance = await scopedCall(srv.url, created.token, 'woc_get_messages', {
+      instance_id: STOPPED_INST.id,
+      chat,
+    });
+    assert.equal(wrongInstance.error, 'scope_violation');
+
+    const send = await scopedCall(srv.url, created.token, 'woc_queue_send', {
+      instance_id: RUNNING_INST.id,
+      username: chat,
+      kind: 'text',
+      text: 'hi',
+    });
+    assert.equal(send.error, 'tool_forbidden');
+
+    assert.equal(srv.agentSessions.bump(created.scope.sid), true);
+    const revoked = await scopedRpc(srv.url, created.token, 'tools/list');
+    assert.equal(revoked.status, 401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('scoped auto token: send bound to chat, jobs private to the session', async () => {
+  const fp = makeTestFingerprint();
+  const srv = await buildMockMcpServer({
+    ...queueDeps(testChat(async () => fp)),
+    withInputLock: async (_inst, run) => run(),
+    clearInputInInstance: async () => {},
+    pasteDraftInInstance: async () => {},
+    sendReturnInInstance: async () => {},
+  });
+  assert.ok(srv.agentSessions);
+  try {
+    const chat = 'test@chatroom';
+    const a = srv.agentSessions.create({
+      instance: RUNNING_INST.id,
+      wxid: 'wxid_self',
+      chat,
+      mode: 'auto',
+    });
+    const b = srv.agentSessions.create({
+      instance: RUNNING_INST.id,
+      wxid: 'wxid_self',
+      chat: 'other@chatroom',
+      mode: 'auto',
+    });
+
+    const list = await scopedRpc(srv.url, a.token, 'tools/list');
+    const names = list.body.result.tools.map((t: any) => t.name);
+    assert.ok(names.includes('woc_queue_send'));
+    assert.ok(names.includes('woc_queue_status'));
+
+    const wrongUser = await scopedCall(srv.url, a.token, 'woc_queue_send', {
+      instance_id: RUNNING_INST.id,
+      username: 'other@chatroom',
+      kind: 'text',
+      text: 'hi',
+    });
+    assert.equal(wrongUser.error, 'scope_violation');
+
+    const wrongKind = await scopedCall(srv.url, a.token, 'woc_queue_send', {
+      instance_id: RUNNING_INST.id,
+      username: chat,
+      kind: 'image',
+      mime_type: 'image/png',
+      image_base64: 'AAAA',
+    });
+    assert.equal(wrongKind.error, 'tool_forbidden');
+
+    const sent = await scopedCall(srv.url, a.token, 'woc_queue_send', {
+      instance_id: RUNNING_INST.id,
+      username: chat,
+      kind: 'text',
+      text: 'hello',
+    });
+    assert.ok(typeof sent.job_id === 'string' && /^[0-9a-f]{32}$/.test(sent.job_id));
+
+    const own = await scopedCall(srv.url, a.token, 'woc_queue_status', {
+      instance_id: RUNNING_INST.id,
+      job_id: sent.job_id,
+    });
+    assert.equal(own.job_id, sent.job_id);
+
+    const foreign = await scopedCall(srv.url, b.token, 'woc_queue_status', {
+      instance_id: RUNNING_INST.id,
+      job_id: sent.job_id,
+    });
+    assert.equal(foreign.error, 'job_not_found');
+
+    const resumeForeign = await scopedCall(srv.url, b.token, 'woc_queue_resume', {
+      instance_id: RUNNING_INST.id,
+      blocked_job_id: sent.job_id,
+    });
+    assert.equal(resumeForeign.error, 'job_not_found');
+
+    const statusNoJob = await scopedCall(srv.url, a.token, 'woc_queue_status', {
+      instance_id: RUNNING_INST.id,
+    });
+    assert.equal(statusNoJob.error, 'job_id_required');
+  } finally {
+    await srv.close();
+  }
 });

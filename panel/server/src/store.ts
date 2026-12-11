@@ -58,6 +58,9 @@ export interface Instance {
   // hard：内存超此值时，无论是否有人在会话都重启（防止 OOM 拖垮宿主）。
   memSoftLimitMB?: number;
   memHardLimitMB?: number;
+  // 实例绑定的微信账号：不带目录后缀的 wxid（doc/agent.md §5.2）。
+  // 未启用智能体或还没绑定时为空。
+  wxid?: string;
   // 容器还没建成功时的原因（#129）：创建/重试创建失败时写入，建成后清除。有值时面板启动不再自动重试
   // （重试多半又要拉镜像，会把面板开始监听拖上好几分钟），卡片显示「创建失败」等管理员点重试。
   // 创建开始时先写一个「未完成」占位：面板在创建途中重启时，重启后能看出这次创建没完成，而不是一个无解释的「未创建」。
@@ -264,6 +267,7 @@ export function publicInstance(i: Instance) {
     createdBy: i.createdBy,
     memSoftLimitMB: i.memSoftLimitMB,
     memHardLimitMB: i.memHardLimitMB,
+    wxid: i.wxid ?? null,
   };
 }
 
@@ -288,6 +292,22 @@ export function setInstanceMemLimits(
   if (s != null && h != null && s >= h) throw new Error('soft 阈值需小于 hard 阈值');
   inst.memSoftLimitMB = s;
   inst.memHardLimitMB = h;
+  persist();
+  return publicInstance(inst);
+}
+
+// 绑定/清除实例的微信账号（wxid，不带目录后缀）。
+// 只负责持久化；账号是否存在由调用方先用 msgdb accounts 探测确认。
+export function setInstanceWxid(id: string, wxid: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const v = (wxid ?? '').trim();
+  if (!v) {
+    delete inst.wxid;
+  } else {
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(v)) throw new Error('wxid 格式不合法');
+    inst.wxid = v;
+  }
   persist();
   return publicInstance(inst);
 }

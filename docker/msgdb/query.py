@@ -12,7 +12,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from msgdb import roomdata, store
+from msgdb import accounts as accounts_mod, roomdata, store
 
 TEXT_LIMIT = 2000
 TYPE_LABELS = {
@@ -165,8 +165,11 @@ class Reader:
             if len(accounts) > 1:
                 raise QueryError("account_required", f"有多个账号：{', '.join(accounts)}")
             account = accounts[0]
-        elif account not in accounts:
-            raise QueryError("account_not_found", f"账号 {account} 没有缓存")
+        else:
+            try:
+                account = accounts_mod.resolve_account(account, accounts)
+            except accounts_mod.AccountLookupError as exc:
+                raise QueryError(exc.code, exc.message) from None
         self.account = account
         self.base = plain / account
         self._conns: dict[Path, sqlite3.Connection] = {}
