@@ -44,7 +44,7 @@ def src(users: str) -> bytes:
 
 
 def build(root: Path) -> None:
-    base = root / "plain" / "wxid_test"
+    base = root / "plain" / "wxid_self_8b13"
     for sub in ("session", "contact", "message"):
         (base / sub).mkdir(parents=True, exist_ok=True)
 
@@ -77,6 +77,7 @@ def build(root: Path) -> None:
         "real_sender_id INT, create_time INT, message_content, source BLOB)"
     )
     con.execute(f"INSERT INTO {dtable} VALUES(?,?,?,?,?,?,?)", (1, 91, 1, 1, 1700000010, "在吗", None))
+    con.execute(f"INSERT INTO {dtable} VALUES(?,?,?,?,?,?,?)", (2, 92, 1, 2, 1700000011, "收到", None))
 
     table = "Msg_" + hashlib.md5(GROUP.encode()).hexdigest()
     con.execute(
@@ -88,12 +89,13 @@ def build(root: Path) -> None:
         (2, 12, 3, 1, 1700000002, b"\x00\x01binary", None),
         (3, 13, 1, 1, 1700000003, "wxid_other:\n普通消息", src("wxid_x")),
         (4, 14, 49, 1, 1700000004, FILE_XML, None),
+        (5, 15, 1, 2, 1700000005, "wxid_self:\n我来回复", src(SELF)),
     ]
     con.executemany(f"INSERT INTO {table} VALUES(?,?,?,?,?,?,?)", rows)
     con.commit()
     con.close()
 
-    fdir = root / "files" / "wxid_test" / "msg" / "file" / time.strftime("%Y-%m", time.localtime(1700000004))
+    fdir = root / "files" / "wxid_self_8b13" / "msg" / "file" / time.strftime("%Y-%m", time.localtime(1700000004))
     fdir.mkdir(parents=True, exist_ok=True)
     (fdir / "demo.txt").write_bytes(b"F" * 50)
 
@@ -105,34 +107,42 @@ def main() -> int:
 
     # 1) 对齐游标：不返回历史，给出 latest
     align = watch.collect(root, files, [(GROUP, -1)], do_sync=False)
-    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 4
+    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 5
     assert align["chats"][GROUP]["name"] == "测试群"
     print("1. 游标对齐不返回历史 ✓")
 
     # 2) 增量：@ 判定、名称、摘要
     out = watch.collect(root, files, [(GROUP, 0)], do_sync=False)
-    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3, 4]
+    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3, 4, 5]
     at = out["messages"][0]
     assert at["mention_self"] is True and at["preview"] == "@AnBot 你好"
     assert at["sender_name"] == "小B备注" and at["chat_name"] == "测试群"
     assert out["messages"][1]["preview"] == "", "非文本不带摘要"
     assert out["messages"][2]["mention_self"] is False
+    # 自己发的消息：is_self=True，即使 @ 了自己也不算被 @
+    me = out["messages"][4]
+    assert me["is_self"] is True and me["mention_self"] is False
+    assert out["self"]["resolved"] is True and out["self"]["wxid"] == SELF
     print("2. @ 判定、名称与摘要 ✓")
 
     # 3) 非文本不卡游标：游标推到 latest
-    assert out["chats"][GROUP]["next_cursor"] == 4
+    assert out["chats"][GROUP]["next_cursor"] == 5
     print("3. 游标越过非文本消息 ✓")
 
     # 4) 只取增量
     tail = watch.collect(root, files, [(GROUP, 2)], do_sync=False)
-    assert [m["local_id"] for m in tail["messages"]] == [3, 4]
+    assert [m["local_id"] for m in tail["messages"]] == [3, 4, 5]
     print("4. since 之后只返回增量 ✓")
 
-    # 4b) 私聊一律算被 @（没有 atuserlist 也成立）
+    # 4b) 私聊只有对方发来的算被 @（没有 atuserlist 也成立）
     dm = watch.collect(root, files, [("wxid_other", 0)], do_sync=False)
     assert dm["messages"][0]["mention_self"] is True
+    assert dm["messages"][0]["is_self"] is False
+    # 自己发的私聊消息不再算“有人找你”
+    assert dm["messages"][1]["is_self"] is True
+    assert dm["messages"][1]["mention_self"] is False
     assert dm["messages"][0]["chat_name"] == "小B备注"
-    print("4b. 私聊一律视为被 @ ✓")
+    print("4b. 私聊对方发来的算被 @ ✓")
 
     # 5) 未知会话报错而不是空成功
     missing = watch.collect(root, files, [("nope@chatroom", 0)], do_sync=False)

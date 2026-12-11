@@ -89,6 +89,7 @@ function message(localId: number, overrides: Partial<WatchMessage> = {}): WatchM
     type: 'text',
     preview: `m${localId}`,
     mention_self: false,
+    is_self: false,
     ...overrides,
   };
 }
@@ -221,7 +222,7 @@ test('messages are filtered per connection by chat, mention and type', async () 
         ok: true,
         chats: { [CHAT]: { name: '测试群', next_cursor: 3, latest: 3 } },
         messages: [
-          message(1, { mention_self: false }),
+          message(1, { mention_self: false, is_self: null }),
           message(2, { mention_self: true }),
           message(3, { mention_self: true, type: 'image', preview: '' }),
         ],
@@ -240,6 +241,7 @@ test('messages are filtered per connection by chat, mention and type', async () 
     const first = plain.events.find((e) => e.event === 'woc/message')!.data.params;
     assert.equal(first.chat_name, '测试群');
     assert.equal(first.sender_name, '测试联系人');
+    assert.equal(first.is_self, null, 'is_self=null 必须原样透传，不能省略');
     assert.equal(typeof plain.events.find((e) => e.event === 'woc/message')!.id, 'number');
   } finally {
     plain.close();

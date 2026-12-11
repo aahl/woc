@@ -31,6 +31,8 @@ export interface WatchMessage {
   type: string;
   preview: string;
   mention_self: boolean;
+  /** true=自己发的；false=确认是别人；null=无法确认（缺表/缺列、发送者 ID 缺失等） */
+  is_self: boolean | null;
   media?: WatchMediaInfo;
 }
 
@@ -39,6 +41,7 @@ export interface WatchResult {
   error?: string;
   message?: string;
   passphrase?: boolean;
+  self?: { wxid: string | null; name: string | null; resolved: boolean };
   chats?: Record<string, { name: string; next_cursor: number; latest: number; error?: string }>;
   messages?: WatchMessage[];
 }
@@ -528,6 +531,7 @@ export class EventHub {
         type: msg.type,
         preview: msg.preview,
         mention_self: msg.mention_self,
+        is_self: msg.is_self,
         ...(mediaField ? { media: mediaField } : {}),
       };
       const frame = sseFrame('woc/message', { jsonrpc: '2.0', method: 'woc/message', params }, this.seq);

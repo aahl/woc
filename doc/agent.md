@@ -21,12 +21,13 @@
 |------|------|
 | 发送权限 | agent 直接持有写工具，自己决定发给谁；不设“只读 + 面板代发”，不设人工确认 |
 | 工具面 | 本会话读工具 + `queue_send` / `queue_status` / `queue_cancel` / `queue_resume`；不给 `open_chat`、`click`、`scroll`、`screenshot`；媒体读取给，但作为 token 的例外 |
-| 令牌 | 每会话一个 scoped token；服务端 `SessionRecord` 带 `gen`，改权限立即作废；每次调用强制 instance/account/chat |
+| 令牌 | 每会话一个 scoped token；服务端 `SessionRecord` 带 `gen`，改权限立即作废；每次调用强制 instance/wxid/chat |
+| 账号 | 首次启用绑定**不带后缀的 wxid**；读时解析到实际目录；切号只暂停、不自动改绑（§5.2） |
 | 防重复 | 面板生成 `turnId`（仅内存）；一轮最多一次 `queue_send`；先写游标再启动本轮；重启丢在途任务、不补发、不重发 |
 | 会话 | 每个群/私聊一个会话，群按 `@chatroom` username 绑定，不按成员拆 |
 | 容器 | 每个会话一个容器，session = container = process；非 root、只读根、无 docker.sock |
 | 生命周期 | 按需启动；空闲 30 分钟销毁；活跃 6 小时或 40 轮换新会话 |
-| 触发 | 每实例白名单；私聊全量；群聊 `@` 或该群关键词，或该群设为 `all`；**依赖 `is_self` 先修好** |
+| 触发 | 每实例白名单；私聊全量；群聊 `@` 或该群关键词，或该群设为 `all`；**依赖三态 `is_self` 先修好** |
 | 回复 | 纯文本；群聊由 agent 按提示词在正文开头写 `@群成员昵称 `；不引用；MVP 不发图；硬顶 500 字 |
 | 配置 | Agent 档案全局（预装命令 / ACP 命令 / 挂载目录）+ 实例默认提示词 + 会话覆盖（profile / model / 模式 / 关键词 / 提示词） |
 | 面板 | 实例设置里的「智能体」卡片，两标签抽屉：会话 / 运行；档案在面板级「智能体档案」页；仅 admin |
@@ -87,15 +88,17 @@
 `/mcp` 现在只有一个全局 `MCP_AUTH_TOKEN`。新增每会话 scoped token + 服务端记录：
 
 ```
-SessionRecord = { instance, account, chat, caps, gen, state }
+SessionRecord = { instance, wxid, chat, caps, gen, state }
 token claims = { v:1, sid, gen, exp }
 ```
+
+`wxid` 是不带目录后缀的账号身份；文件系统访问时再解析成实际目录，见 §5.2。
 
 - 用 `MCP_AUTH_TOKEN` 派生的密钥做 HMAC 签名；签名只证明“是我发的”，**有效性由 `SessionRecord` 决定**。
 - `/mcp` 每次调用都查 `SessionRecord`：`sid` 存在、`gen` 相等、`state` 有效、`caps` 覆盖该工具；否则拒绝。
 - 以下动作立即 `gen++`，旧 token 立刻失效：`off`、`auto→observe` 降级、实例停止、账号变化、profile 变更、删除会话、面板判定异常。
 - `observe ↔ auto` 必须销毁并重建 ACP 会话；工具列表和 headers 都变了，只 bump gen 不够。
-- 每次调用强制：`instance_id` 等于绑定实例；读工具的 `chat` 等于绑定会话；`account` 不能由客户端随便传；`queue_send` 的 `username` 等于绑定会话；`job_id` 属于本会话。
+- 每次调用强制：`instance_id` 等于绑定实例；读工具的 `chat` 等于绑定会话；`account` 参数不接受客户端自填，服务端一律用绑定的 wxid；`queue_send` 的 `username` 等于绑定会话；`job_id` 属于本会话。
 - `tools/list`、`tools/call`、`initialize.instructions` 使用同一份权限投影。
 - `initialize.instructions` 按 token 分叉：全局 token 保留“发送前要用户批准”；agent token 明确“只发本会话、直接入队、不要请求人工批准”。
 - TTL 覆盖会话最长寿命（默认 8 小时 > 6 小时回收）；立即作废靠 `gen`，不等过期。
@@ -162,12 +165,42 @@ token claims = { v:1, sid, gen, exp }
   - 不补发、不重试、不在 UI 标“结果未知”。
 - `session/cancel`、ACP 断连、容器销毁都不撤回已受理任务；重启后这些任务也不恢复。
 
+### 5.2 实例账号绑定
+
+账号是实例级身份锚点：决定读哪个库、发给哪个界面。
+
+- 绑定值存**不带后缀的 wxid**（`wxid_example`），不是目录名 `wxid_example_1234`。后缀是安装实例标识，重装/重新登录后可能变，wxid 不变。
+- 读的时候再解析成实际目录：目录名等于 wxid 直接用；否则按「去掉 4 位 hex 后缀后相等」匹配；找不到 → `account_not_found`；同一个 wxid 命中多个目录 → `account_ambiguous`。
+- 面板、令牌、日志、审计统一用 wxid；只有真正访问文件系统时才用带后缀的目录名。
+
+探测命令 `msgdb accounts`：只做目录 stat，不解密、不读文件内容。输出数据账号（目录名、wxid、最近 db mtime、库大小、分片数、是否有 session/contact）、`all_users/login` 登录记录、`plain/` 缓存账号、推荐值和 `needs_choice`。
+
+真实实例（2026-12-11）实测：`all_users/login/<wxid>/key_info.db` 的目录名就是无后缀 wxid，与数据目录去后缀后相等；该实例只有一个数据账号、一个登录记录，`needs_choice=false`。`key_info.db` 的 mtime 比消息库旧一天，不能当「当前账号」信号；当前账号按 `db_storage` 里 `.db` 的最新 mtime 判断。
+
+首次启用时（见 §12.2）：
+
+| 数据账号数 | 行为 |
+|------------|------|
+| 0 | 状态 `no_account`，不启用；总开关不可用 |
+| 1 | 自动绑定，不弹窗 |
+| >1 | 列出候选（wxid、昵称、最近写入、库大小、是否在 `login` 里），推荐 mtime 最新的一个，**必须人工确认**；时间并列不猜 |
+
+运行期检测（仅绑定后）：
+
+- 保存水位：上次探测时各数据目录和登录记录的时间。只有**晚于水位**的新活动才算信号，避免历史目录反复误报。
+- 时机：每次触发前跑一次探测；启用期间每 60 秒一次；`sync` 结束后顺带检查。
+- 信号：新的 `login` 记录、新的数据目录出现且晚于水位、绑定目录消失、绑定目录停止写入而别的目录在前进。
+- 任一命中 → `account_suspect`：暂停该实例触发，**同时暂停队列派发**（已排队任务不执行），`gen++` 作废令牌，UI 红条；**不自动恢复**，即使切回原号也要人工确认。
+- 不自动改绑：自动改绑等于 agent 悄悄换号读消息，比停下来更危险。
+
+`is_self` 与账号绑定是两层：`is_self` 只判断「这条消息是不是当前读的这个库的主人发的」，切号不会把它变成 `null`，也不会自动修正；账号是否还是绑定的那个，由本节的状态负责。
+
 ## 6. 触发
 
 | 项 | 默认 |
 |----|------|
 | 会话范围 | 每实例一个显式白名单，默认空 = 不启用 |
-| 私聊 | 对方发来的所有消息（`is_self=false`） |
+| 私聊 | 对方发来的所有消息（`is_self === false`） |
 | 群聊 | `mention_self` 或命中该群关键词；单个群可设为 `all` |
 | 消息类型 | 文字 + 图片（图片只给元信息，agent 需要时调 `woc_get_media`） |
 | 合并 | 3 秒静默，或 10 条 / 4000 字先发；按消费到的 DB 消息算，不是微信实时去抖 |
@@ -178,14 +211,20 @@ token claims = { v:1, sid, gen, exp }
 
 ### 6.1 `is_self` 是硬前置
 
-当前代码没有 `is_self`（`WatchMessage` 和 SSE 事件都只有 `mention_self`）。私聊 `mention_self` 无条件为 true，`watch.py` 的 self 身份取自第一个会话所在分片的 `Name2Id WHERE rowid=2`；跨分片 rowid 不通用，会取错。结果是 agent 会被自己刚发的消息再次触发。
+原实现只有 `mention_self`：私聊无条件为 true，`watch.py` 的 self 身份取自第一个会话所在分片的 `Name2Id WHERE rowid=2`；跨分片 rowid 不通用，会取错。结果是 agent 会被自己刚发的消息再次触发。
 
-循环启动前必须先修：
+循环启动前必须按三态实现：
 
-- 账号目录名去掉 `_[0-9a-f]{4}` 后缀得到自己的 wxid；在每个分片里按 `user_name` 反查自己的 rowid；失败才回落 `rowid=2`；两者都失败 → `self_unknown`，循环不启动。
-- 每个分片里 `is_self = (real_sender_id == self_rowid)`；写进 `WatchMessage` 和 SSE 事件。不要用 `status` 判。
-- 私聊 `mention_self = !is_self`；群聊要求 atuserlist 命中自己且 `!is_self`；昵称回退只作辅助，不能把 self 消息标成 @。
-- `self_unknown` fail-closed，不猜。
+- self 解析：用绑定的 wxid（或账号目录名去 `_[0-9a-f]{4}` 后缀）在每个分片里按 `user_name` 反查自己的 rowid；查不到 → 该分片身份未知。`rowid=2` 只在它的 `user_name` 也等于候选 wxid 时接受，否则未知。
+- `is_self` 是 **`true` / `false` / `null`**：
+  - `false` 只表示「确认是别人」；
+  - `null` 表示「无法确认」：缺 `Name2Id` / `user_name` / `real_sender_id` 列、自己解析失败、候选歧义、分片间身份冲突、`real_sender_id` 为空/0/查不到映射、旧镜像输出没有这个字段。
+- 私聊 `mention_self` 只在 `is_self === false` 时为 true；群聊 @ 同样要求 `is_self === false`；`null` 一律不触发。
+- mention 只对文本消息计算；系统消息（`base_type >= 10000`）不参与 @ 判定。
+- 昵称回退要求 `@昵称` 后面不是字母/数字/汉字（或已到结尾），避免 `@AnBot2` 命中 `@AnBot`。
+- 分片缺表/缺列不能抛异常拖垮整批：该分片消息标 `null`，其余会话照常返回。
+- `WatchMessage` 和 SSE 事件都带 `is_self`；`msgdb.ts` 不做协议校验，消费方必须把**缺字段当 `null`**，不能当 `false`。
+- agent 循环只对 `is_self === false` 的消息触发；`true` 跳过；`null` 跳过并记审计。
 
 ### 6.2 关键词
 
@@ -409,6 +448,9 @@ chat.model ? chat.model : agent 自己的默认
 | 认证失败（401/403 / `auth_required`） | 不重试；该 profile 在所有实例下的会话暂停并标 `auth_failed`，改环境后手动恢复 |
 | OCR / 数据库没就绪 | `auto` 触发前预检；不满足就跳过并标 `degraded`，不起容器、不调模型；`observe` 只读 DB，不因 OCR 停摆 |
 | 实例已停止 | 跳过触发；队列里的任务标 `instance_stopped` |
+| 账号可疑 / 切号 | 暂停该实例触发 **并暂停队列派发**，`gen++`，标 `account_suspect`；不自动恢复，人工确认后继续 |
+| 绑定账号找不到 / 同 wxid 多目录 | 标 `account_mismatch` / `account_ambiguous`，同上；UI 提供「重新选择账号」 |
+| `is_self = null` | 跳过该条，不触发、不计数；记一条审计，不拖垮这一批 |
 | 队列 `blocked` | 只通知人；`human_in_control` + `dispatched='no'` 可让 agent 解（§4.3），其他原因人解 |
 | 队列满 | 拒绝新任务 `queue_full`，agent 结束回合，不重试本轮 |
 | 越权工具调用 | 拒绝 + 审计；同一会话累计 5 次 → 降为 `observe` |
@@ -442,7 +484,8 @@ chat.model ? chat.model : agent 自己的默认
 实例设置里的「智能体」卡片，点开两标签抽屉，仅 `admin`：
 
 - **会话**：同步会话、搜索、批量设置；顶部「默认档案」下拉；行内编辑档案（引用全局）、模型（可选，留空用 agent 默认）、模式、关键词、提示词覆盖、冷却；状态列显示“未触发原因 / 冷却中 / 运行中 / 队列第 N 位 / 被卡住：原因”。
-- **运行**：队列、`blocked` 原因、最近 50 条动作（含 `observe` 的建议回复预览）、错误；暂停/停止/恢复按钮。
+- **运行**：顶部「实例账号」行（`unbound` / `bound` / `mismatch` / `account_ambiguous` / `no_account`，显示 wxid 和「更换」）；队列、`blocked` 原因、最近 50 条动作（含 `observe` 的建议回复预览）、错误；暂停/停止/恢复按钮。
+- 账号选择只在三种时机出现：首次启用（`unbound` 且多个数据账号）、绑定失效后点「重新选择账号」、手动点「更换」。已绑定且正常时不重复弹窗；`unbound` 且只有一个数据账号时直接绑定、不弹。聊天触发时没有任何交互 UI，读不到就按 `account_mismatch` 停。
 - 档案不在这里：面板设置新增「智能体档案」页（全局），新建/编辑/删除、预装命令列表、ACP 命令、目录映射、「预热」和「测试连接」；实例抽屉只显示当前默认档案和「管理档案」入口。
 - 右上角「默认提示词」编辑弹窗。
 - 切到 `auto` 时弹一句：“只在信任的会话绑定 ACP agent，agent 可访问局域网。”
@@ -452,7 +495,7 @@ chat.model ? chat.model : agent 自己的默认
 
 - 最近动作只放内存（有界，重启丢失）；不存思考、工具原始输出或令牌。
 - 审计只记工具名、会话哈希、任务 ID、结果和耗时，不记正文、`media_id`/URL 和令牌。
-- 卡片摘要显示：已启用会话数、模式分布、凭据/OCR/DB 异常角标。
+- 卡片摘要显示：已启用会话数、模式分布、凭据/OCR/DB/账号异常角标。
 
 ## 13. 成本与预算（待定）
 
@@ -461,6 +504,7 @@ chat.model ? chat.model : agent 自己的默认
 ## 14. 风险
 
 - **目标身份**：`username` 不证明 GUI 收件人；同名、切号、旧卷都可能错。这是队列既有问题，ACP 不额外承诺；`auto` 只给信任会话。
+- **切号**：绑定后切到别的号，`is_self` 不会发现（它只描述被读的那个库）；靠账号水位探测，发现即停触发和队列、不自动恢复。切走期间的消息 agent 看不到；切回原号也要人工确认。
 - **提示注入**：聊天内容是别人写的。agent 被注入后最多用本会话的写工具发错话，不能跨会话；仍然需要 `observe` 试运行和事后审计。
 - **局域网**：不阻断；agent 若自带 Bash，被注入后可以扫/打局域网。这是用户接受的部署选择。
 - **媒体**：`media_id`/URL 是 24 小时匿名取件码，不绑实例/账号；泄漏 = 文件在 24h 内泄漏。scoped token 管不住，已知例外。
@@ -486,19 +530,20 @@ chat.model ? chat.model : agent 自己的默认
 | 1 | 沙箱与挂载 | 非 root、只读根、tmpfs、无 `docker.sock`；只读 auth 目录挂载成功；挂 `docker.sock` 被拒绝 |
 | 2 | 预装与 ACP 握手 | 预热执行 `preinstall` 后，会话能直接运行 `acpCommand`（如 `opencode acp`）；`initialize` → `session/new` 正常，stdout 只有 ACP 帧 |
 | 3 | 真实面板 `/mcp` | 用会话 token 把 `http://woc-panel:8080/mcp` 作为 HTTP MCP 传入；agent 能看到 `woc_*` 并成功调用一个读工具 |
-| 4 | 令牌与代次 | 别的 `instance/chat/account/job_id` 全部拒绝并审计；`gen++` 后旧 token 立即失效；`observe` token 看不到 `queue_send` |
-| 5 | 自激与游标 | 修复后的 `is_self` 让 agent 自己的消息不触发；断线/重启后游标续读，不跳消息 |
+| 4 | 令牌与代次 | 别的 `instance/chat/账号/job_id` 全部拒绝并审计；`gen++` 后旧 token 立即失效；`observe` token 看不到 `queue_send` |
+| 5 | 自激与游标 | 修复后的三态 `is_self` 让 agent 自己的消息不触发；`null` 不触发；断线/重启后游标续读，不跳消息 |
 | 6 | 预装与只读树 | 预装后断网启动 agent；会话只读挂载 `/opt/agents`；临时 `npx` 只写 `/tmp/npm-cache` |
+| 7 | 账号绑定 | `msgdb accounts` 在真实实例上列出数据账号、登录记录和缓存；单账号自动绑定、多账号要求确认；切号后标 `account_suspect`，触发和队列同时暂停 |
 
 ### B. 依赖模型
 
 | # | 验证 | 通过标准 |
 |---|------|----------|
-| 7 | 一轮 prompt | agent 能跑一轮、调 `woc_get_messages`，最终正文/工具调用可观察 |
-| 8 | 模型覆盖 | 同一 profile 下两个会话，一个指定模型、一个不指定；后者用 agent 默认；指定不存在的模型报 `model_unavailable` |
-| 9 | 发送与防重复 | 测试群 `@` → `queue_send` → 队列发出；同 `turnId` 第二次被拒；`observe` 零发送 |
-| 10 | `resume` 门禁 | `human_in_control` + `dispatched='no'` 可解；`send_unconfirmed` 被拒，必须人解 |
-| 11 | 故障注入 | 准入前后、GUI 派发前后分别中断面板；不跨会话、不把同一轮发两遍、不跳未消费消息；允许丢在途回复；关停后无新准入 |
+| 8 | 一轮 prompt | agent 能跑一轮、调 `woc_get_messages`，最终正文/工具调用可观察 |
+| 9 | 模型覆盖 | 同一 profile 下两个会话，一个指定模型、一个不指定；后者用 agent 默认；指定不存在的模型报 `model_unavailable` |
+| 10 | 发送与防重复 | 测试群 `@` → `queue_send` → 队列发出；同 `turnId` 第二次被拒；`observe` 零发送 |
+| 11 | `resume` 门禁 | `human_in_control` + `dispatched='no'` 可解；`send_unconfirmed` 被拒，必须人解 |
+| 12 | 故障注入 | 准入前后、GUI 派发前后分别中断面板；不跨会话、不把同一轮发两遍、不跳未消费消息；允许丢在途回复；关停后无新准入 |
 
 ### P0 最先验证的 3 件事
 
@@ -508,7 +553,7 @@ chat.model ? chat.model : agent 自己的默认
 
 ## 16. 分阶段落地
 
-- **P0 前置**：修 `is_self`（§6.1）；实现 `SessionRecord + gen`、scoped token、`turnId`（内存）；profile `preinstall` / `mounts`；专用网络和 Host 放行。这些不是“以后再说”，是循环开工的前提。
+- **P0 前置**：修 `is_self`（§6.1）；实现 `SessionRecord + gen`、scoped token、`turnId`（内存）；账号绑定与切号探测（§5.2）；profile `preinstall` / `mounts`；专用网络和 Host 放行。这些不是“以后再说”，是循环开工的前提。
 - **P1（只观察）**：EventHub 内部订阅、独立游标、会话管理、容器启动器、ACP 客户端、读工具、媒体、`observe` 模式。只开一个会话，建议回复只显示在面板。
   - 验收：真实群跑 24 小时，建议质量可看、容器不崩、没有越权、没有自激。
 - **P2（能发）**：`queue_send`、`auto` 模式、`turnId` 准入、人在接管静默、智能体卡片。先给一个测试群或非主力号。
@@ -528,9 +573,13 @@ chat.model ? chat.model : agent 自己的默认
 - `panel/server/src/agent-container.ts`：容器创建/附加/回收、mounts。
 - `panel/server/src/agent-prewarm.ts`：预装容器、`preinstall` 执行、`/opt/agents` 发布与清理。
 - `panel/server/src/agent-token.ts`：scoped token、SessionRecord、gen。
+- `panel/server/src/agent-account.ts`：账号绑定、`msgdb accounts` 调用、水位与切号探测。
 - `panel/server/src/mcp.ts`：工具过滤、参数校验、turnId 准入、resume 门禁。
 - `panel/server/src/events.ts`：内部订阅钩子、`is_self`。
-- `docker/msgdb/watch.py`：self 身份、`is_self`、mention。
+- `panel/server/src/msgdb.ts`：读路径统一传绑定的 wxid。
+- `docker/msgdb/accounts.py`：账号目录与登录记录探测（只 stat）。
+- `docker/msgdb/watch.py`：self 身份、三态 `is_self`、mention。
+- `docker/msgdb/query.py`：`Reader` 接受 wxid 并解析成实际目录。
 - `panel/server/src/store.ts`：全局 `agentProfiles`、实例 `defaultProfileId` / `agentChats`。
 - `panel/web/src/pages/Admin.tsx`：智能体卡片与全局档案页。
 - `doc/agent.md`：本文。

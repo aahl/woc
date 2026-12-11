@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from msgdb import crypto, media, query, sites, store, sync as sync_mod, watch
+from msgdb import accounts as accounts_mod, crypto, media, query, sites, store, sync as sync_mod, watch
 
 
 def _emit(payload: dict, code: int = 0) -> int:
@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("probe", help="探测账号、库与缓存状态")
+    sub.add_parser("accounts", help="探测账号目录与登录元数据（只 stat，不解密）")
 
     sp = sub.add_parser("sync", help="解密变更的库到缓存")
     sp.add_argument("--account", help="只同步指定账号")
@@ -107,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
     files = Path(args.files) if args.files else store.files_root()
 
     try:
+        if args.cmd == "accounts":
+            return _emit(accounts_mod.probe_accounts(root, files))
+
         if args.cmd == "probe":
             return _emit(sync_mod.probe(root, files))
 
