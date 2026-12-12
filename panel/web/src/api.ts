@@ -71,6 +71,7 @@ export interface PanelInstance {
   memSoftLimitMB?: number;
   memHardLimitMB?: number;
   wxid?: string | null; // 实例绑定的微信账号（不带目录后缀）
+  agentEnabled?: boolean; // 智能体总开关
 }
 export interface MemLimits {
   soft: number | null;

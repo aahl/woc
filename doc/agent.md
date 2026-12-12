@@ -40,7 +40,7 @@
 ## 3. 架构
 
 ```
-微信实例 ──本地库轮询──> EventHub ──内部订阅──> 会话管理（panel/server/src/agent.ts）
+微信实例 ──本地库轮询──> EventHub ──内部订阅──> 会话管理（panel/server/src/agent-manager.ts）
                                                     │ ACP v1 / stdio
                                                     ▼
                                           agent 容器（每会话一个，非 root）
@@ -333,6 +333,8 @@ chat.model ? chat.model : agent 自己的默认
 - 只存引用和覆盖项，不复制命令和长 prompt；群改名不丢配置；群被删了配置变孤儿，列表里标出来，不自动清。
 - `accounts.json` 每次同步全量重写；只存稀疏覆盖，会话列表从 DB 分页，不物化所有默认 `off` 会话。
 - 运行游标 / 会话状态单独存（`agent-state.json`），不写进 `accounts.json`。
+- 实例字段：`wxid`、`agentEnabled`、`agentPrompt`、`agentChats`（按 username 的稀疏配置）。
+- 已提供管理员接口：`GET .../agent/config`、`PUT .../agent/enabled`、`PUT .../agent/prompt`、`PUT .../agent/chats/:username`。
 
 `mounts`：
 
@@ -572,6 +574,8 @@ chat.model ? chat.model : agent 自己的默认
 
 - **P0 前置**：修 `is_self`（§6.1）；实现 `SessionRecord + gen`、scoped token、`turnId`（内存）；账号绑定与切号探测（§5.2）；profile `preinstall` / `mounts`；专用网络和 Host 放行。这些不是“以后再说”，是循环开工的前提。
 - **P1（只观察）**：EventHub 内部订阅、独立游标、会话管理、容器启动器、ACP 客户端、读工具、媒体、`observe` 模式。只开一个会话，建议回复只显示在面板。
+  - 当前 MVP 已实现：按实例轮询、按会话惰性起容器、observe/auto 房卡、触发判定、冷启动/增量提示词、建议回复存内存。
+  - 未做：游标落盘（`agent-state.json`）、启动时按标签清理残留容器、turnId 一轮一次准入、EventHub 内部订阅（目前独立轮询）。
   - 验收：真实群跑 24 小时，建议质量可看、容器不崩、没有越权、没有自激。
 - **P2（能发）**：`queue_send`、`auto` 模式、`turnId` 准入、人在接管静默、智能体卡片。先给一个测试群或非主力号。
   - 验收：连续几天没有重复发送、没有发错会话、一键停止有效。
@@ -585,8 +589,10 @@ chat.model ? chat.model : agent 自己的默认
 
 实现文件（建议）：
 
-- `panel/server/src/agent.ts`：会话管理、状态、游标、turnId。
+- `panel/server/src/agent-manager.ts`：会话管理、状态、游标、turnId（当前 MVP 未含 turnId）。
 - `panel/server/src/agent-acp.ts`：ACP v1 客户端。
+- `panel/server/src/agent-trigger.ts`：触发判定（私聊/@/关键词/冷却/积压/self 过滤）。
+- `panel/server/src/agent-prompt.ts`：冷启动简报和每轮提醒。
 - `panel/server/src/agent-container.ts`：容器创建/附加/回收、mounts。
 - `panel/server/src/agent-prewarm.ts`：预装容器、`preinstall` 执行、`/opt/agents` 发布与清理。
 - `panel/server/src/agent-token.ts`：scoped token、SessionRecord、gen。

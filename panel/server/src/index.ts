@@ -25,6 +25,10 @@ import {
   findInstance,
   setInstanceMemLimits,
   setInstanceWxid,
+  setInstanceAgentEnabled,
+  setInstanceAgentPrompt,
+  setInstanceAgentChat,
+  getInstanceAgentConfig,
   userInstances,
   userCanAccess,
   createInstance,
@@ -130,6 +134,7 @@ import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
 import { AccountGuard } from './agent-account.js';
+import { AgentManager } from './agent-manager.js';
 import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
 import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
@@ -797,6 +802,7 @@ app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
       const instance = setInstanceWxid(inst.id, null);
       accountGuard.clear(inst.id);
       mcpRuntime?.resumeAgentSends?.(inst.id);
+      await agentManager?.stop(inst.id);
       return { instance };
     } catch (e: any) {
       return reply.code(400).send({ error: e?.message || '清除账号失败' });
@@ -819,9 +825,83 @@ app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
     const instance = setInstanceWxid(inst.id, wxid);
     accountGuard.bind(inst.id, wxid);
     mcpRuntime?.resumeAgentSends?.(inst.id);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
     return { instance, probe, guard: accountGuard.status(inst.id) };
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '绑定账号失败' });
+  }
+});
+
+// 智能体配置（仅管理员）：总开关、默认提示词、按会话的模式/关键词/模型/冷却。
+app.get('/api/admin/instances/:id/agent/config', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try {
+    return getInstanceAgentConfig(inst.id);
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '读取配置失败' });
+  }
+});
+
+app.get('/api/admin/instances/:id/agent/sessions', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled', message: '先配置 MCP_AUTH_TOKEN' });
+  return agentManager.status(inst.id);
+});
+
+app.put('/api/admin/instances/:id/agent/enabled', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const enabled = (req.body as any)?.enabled === true;
+  if (enabled && accountGuard.status(inst.id).state === 'suspect') {
+    return reply.code(409).send({ error: 'account_suspect', message: '账号可疑，先确认账号再启用' });
+  }
+  try {
+    const instance = setInstanceAgentEnabled(inst.id, enabled);
+    const fresh = findInstance(inst.id);
+    if (fresh) {
+      if (enabled) await agentManager?.start(fresh);
+      else await agentManager?.stop(inst.id);
+    }
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/prompt', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const prompt = (req.body as any)?.prompt;
+  if (prompt !== null && typeof prompt !== 'string') return reply.code(400).send({ error: 'prompt 必须是字符串或 null' });
+  try {
+    const instance = setInstanceAgentPrompt(inst.id, prompt);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/chats/:username', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const username = decodeURIComponent(String((req.params as any).username ?? ''));
+  try {
+    const result = setInstanceAgentChat(inst.id, username, (req.body as any) ?? {});
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return result;
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
   }
 });
 
@@ -851,6 +931,7 @@ app.post('/api/admin/instances/:id/agent/account/confirm', async (req, reply) =>
   }
   const guard = accountGuard.bind(inst.id, inst.wxid);
   mcpRuntime?.resumeAgentSends?.(inst.id);
+  if (inst.agentEnabled) await agentManager?.update(inst);
   return { guard, probe };
 });
 
@@ -2211,6 +2292,7 @@ app.all('/desktop/:id/*', desktopHandler);
 // ---------- 事件流（GET /api/events）：共用 MCP token，跟随读侧开关 MCP_ALLOW_DB_READ；关着返回 404 ----------
 const MCP_TOKEN = (process.env.MCP_AUTH_TOKEN ?? '').trim();
 const accountGuard = new AccountGuard();
+let agentManager: AgentManager | null = null;
 let mcpRuntime: ReturnType<typeof registerMcp> | null = null;
 registerEventStream(app, {
   enabled: process.env.MCP_ALLOW_DB_READ === '1' && MCP_TOKEN !== '',
@@ -2273,9 +2355,15 @@ mcpRuntime = registerMcp(app, {
   hasActiveSession: (id) => hasActiveSession(id),
 });
 
+agentManager = mcpRuntime?.agentSessions
+  ? new AgentManager(mcpRuntime.agentSessions, Date.now, (line) => appendPanelLog('INFO', line))
+  : null;
+
 // 启动时给已有绑定建立水位；之后每 60 秒探测一次，发现换号就暂停发送。
 for (const inst of listInstances()) {
-  if (inst.wxid) accountGuard.bind(inst.id, inst.wxid);
+  if (!inst.wxid) continue;
+  accountGuard.bind(inst.id, inst.wxid);
+  if (inst.agentEnabled) void agentManager?.start(inst);
 }
 const ACCOUNT_POLL_MS = Math.max(15_000, Number(process.env.WOC_AGENT_ACCOUNT_POLL_MS || 60_000));
 async function pollAgentAccounts(): Promise<void> {
@@ -2288,6 +2376,7 @@ async function pollAgentAccounts(): Promise<void> {
       const status = accountGuard.observe(inst.id, probe);
       if (status.state === 'suspect' && before !== 'suspect') {
         mcpRuntime?.suspendAgentSends?.(inst.id, 'account_suspect');
+        void agentManager?.stop(inst.id);
         appendPanelLog('WARN', `实例「${inst.name}」账号可疑：${status.reason}；已暂停发送，请人工确认`);
       }
     } catch {

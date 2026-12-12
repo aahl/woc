@@ -1,0 +1,444 @@
+/**
+ * 智能体会话管理（MVP）：按实例轮询、按会话起容器、observe/auto 各一张房卡。
+ *
+ * 当前范围：
+ * - 独立游标只在内存；面板重启后重新对齐，不补历史。
+ * - 每个会话一个容器、一个 ACP 会话；空闲 30 分钟或 40 轮回收。
+ * - 只处理文字/图片消息；触发规则见 agent-trigger.ts。
+ * - observe 的建议回复存在内存里，供面板展示；auto 由 agent 自己调用 woc_queue_send。
+ */
+
+import { PassThrough } from 'node:stream';
+import { createHash } from 'node:crypto';
+import type { AgentChatConfig, Instance } from './store.js';
+import { dockerClient, ensureAgentNetwork } from './docker.js';
+import { msgdbQuery, msgdbWatch } from './msgdb.js';
+import { AcpClient, type AcpMcpServer } from './agent-acp.js';
+import type { AgentSessions } from './agent-token.js';
+import { buildColdStart, buildTurnPrompt, type PromptMessage } from './agent-prompt.js';
+import { pickTrigger, type TriggerMessage } from './agent-trigger.js';
+
+const IDLE_MS = 30 * 60_000;
+const MAX_AGE_MS = 6 * 60 * 60_000;
+const MAX_TURNS = 40;
+
+interface ChatSession {
+  chat: string;
+  isGroup: boolean;
+  mode: 'observe' | 'auto';
+  sid: string;
+  client: AcpClient;
+  container: any;
+  sessionId: string | null;
+  startedAt: number;
+  lastUsedAt: number;
+  turns: number;
+  busy: boolean;
+  collect: string[] | null;
+  suggestion: { text: string; at: number } | null;
+  error: string | null;
+}
+
+interface InstanceState {
+  inst: Instance;
+  timer?: NodeJS.Timeout;
+  cursors: Map<string, number>;
+  lastTriggers: Map<string, number>;
+  polling: boolean;
+  lastError: string | null;
+  lastPollAt: number | null;
+}
+
+export interface AgentSessionView {
+  chat: string;
+  mode: 'observe' | 'auto';
+  session_id: string | null;
+  turns: number;
+  started_at: number;
+  last_used_at: number;
+  suggestion: { text: string; at: number } | null;
+  error: string | null;
+}
+
+export class AgentManager {
+  private readonly instances = new Map<string, InstanceState>();
+  private readonly sessions = new Map<string, ChatSession>();
+  private readonly log: (line: string) => void;
+
+  constructor(
+    private readonly agentSessions: AgentSessions,
+    private readonly now: () => number = () => Date.now(),
+    log?: (line: string) => void,
+  ) {
+    this.log = log ?? ((line) => console.log(line));
+  }
+
+  private key(instanceId: string, chat: string): string {
+    return `${instanceId}\u0000${chat}`;
+  }
+
+  private configured(inst: Instance): Array<[string, AgentChatConfig & { mode: 'observe' | 'auto' }]> {
+    return Object.entries(inst.agentChats ?? {}).filter(([, cfg]) => cfg.mode !== 'off') as
+      Array<[string, AgentChatConfig & { mode: 'observe' | 'auto' }]>;
+  }
+
+  async start(inst: Instance): Promise<void> {
+    if (this.instances.has(inst.id)) return;
+    const chats = this.configured(inst).map(([chat]) => chat);
+    const state: InstanceState = {
+      inst,
+      cursors: new Map(),
+      lastTriggers: new Map(),
+      polling: false,
+      lastError: null,
+      lastPollAt: null,
+    };
+    this.instances.set(inst.id, state);
+    if (!chats.length) return;
+    // 先对齐游标，避免把启动前的历史消息全部回一遍；对齐失败就不启动，等人处理
+    try {
+      const aligned = await msgdbWatch(inst, chats.map((chat) => ({ chat, since: -1 })));
+      if (!aligned.ok || !aligned.chats) {
+        state.lastError = aligned.error || 'watch_failed';
+        this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
+        return;
+      }
+      for (const chat of chats) {
+        state.cursors.set(chat, aligned.chats[chat]?.next_cursor ?? 0);
+      }
+    } catch (e: any) {
+      state.lastError = String(e?.message || e);
+      this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
+      return;
+    }
+    const ms = Math.max(2000, Number(process.env.WOC_AGENT_POLL_MS || 5000));
+    state.timer = setInterval(() => { void this.poll(inst.id); }, ms);
+    state.timer.unref();
+  }
+
+  async stop(instanceId: string): Promise<void> {
+    const state = this.instances.get(instanceId);
+    if (state?.timer) clearInterval(state.timer);
+    this.instances.delete(instanceId);
+    for (const [key, session] of this.sessions) {
+      if (key.startsWith(`${instanceId}\u0000`)) await this.closeSession(key, session);
+    }
+  }
+
+  async update(inst: Instance): Promise<void> {
+    await this.stop(inst.id);
+    await this.start(inst);
+  }
+
+  status(instanceId: string): {
+    running: boolean;
+    last_poll_at: number | null;
+    last_error: string | null;
+    sessions: AgentSessionView[];
+  } {
+    const state = this.instances.get(instanceId);
+    const sessions: AgentSessionView[] = [];
+    for (const [key, s] of this.sessions) {
+      if (!key.startsWith(`${instanceId}\u0000`)) continue;
+      sessions.push({
+        chat: s.chat,
+        mode: s.mode,
+        session_id: s.sessionId,
+        turns: s.turns,
+        started_at: s.startedAt,
+        last_used_at: s.lastUsedAt,
+        suggestion: s.suggestion,
+        error: s.error,
+      });
+    }
+    return {
+      running: !!state,
+      last_poll_at: state?.lastPollAt ?? null,
+      last_error: state?.lastError ?? null,
+      sessions,
+    };
+  }
+
+  private async poll(instanceId: string): Promise<void> {
+    const state = this.instances.get(instanceId);
+    if (!state || state.polling) return;
+    state.polling = true;
+    const inst = state.inst;
+    try {
+      const entries = this.configured(inst);
+      if (!entries.length) return;
+      const chats = entries.map(([chat]) => ({ chat, since: state.cursors.get(chat) ?? 0 }));
+      const res = await msgdbWatch(inst, chats);
+      if (!this.instances.has(instanceId)) return;
+      state.lastPollAt = this.now();
+      if (!res.ok) {
+        state.lastError = res.error || 'watch_failed';
+        return;
+      }
+      state.lastError = null;
+      for (const [chat, cfg] of entries) {
+        const meta = res.chats?.[chat];
+        if (!meta) continue;
+        const batch = (res.messages ?? []).filter((m) => m.chat === chat);
+        state.cursors.set(chat, meta.next_cursor);
+        if (!batch.length) continue;
+        const isGroup = chat.includes('@chatroom');
+        const nowSec = Math.floor(this.now() / 1000);
+        const picked = pickTrigger(cfg, isGroup, batch as TriggerMessage[], {
+          nowSec,
+          cooldownSec: cfg.cooldownSec,
+          lastTriggerAt: state.lastTriggers.get(chat),
+        });
+        if (!picked) continue;
+        state.lastTriggers.set(chat, nowSec);
+        const key = this.key(inst.id, chat);
+        const existing = this.sessions.get(key);
+        if (existing?.busy) continue;
+        await this.turn(inst, key, chat, meta?.name || chat, isGroup, cfg, batch, picked.decision.reason);
+      }
+    } catch (e: any) {
+      state.lastError = String(e?.message || e);
+    } finally {
+      state.polling = false;
+      await this.reapIdle();
+    }
+  }
+
+  private async turn(
+    inst: Instance,
+    key: string,
+    chat: string,
+    chatName: string,
+    isGroup: boolean,
+    cfg: AgentChatConfig & { mode: 'observe' | 'auto' },
+    batch: Array<{ local_id: number; ts: number; type: string; preview: string; is_self: boolean | null; mention_self: boolean; sender: string; sender_name: string }>,
+    trigger: string,
+  ): Promise<void> {
+    let session: ChatSession | null | undefined = this.sessions.get(key);
+    if (!session || !session.client) session = await this.openSession(inst, chat, isGroup, cfg.mode);
+    if (!session) {
+      const state = this.instances.get(inst.id);
+      if (state) state.lastError = 'agent_start_failed';
+      return;
+    }
+    if (!this.instances.has(inst.id)) {
+      await this.closeSession(key, session);
+      return;
+    }
+    session.busy = true;
+    session.collect = [];
+    try {
+      const prompt = session.sessionId
+        ? buildTurnPrompt({
+            mode: cfg.mode, isGroup, username: chat, trigger,
+            messages: batch.map((m) => this.toPromptMessage(m)),
+          })
+        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride, trigger, batch);
+      if (!session.sessionId) {
+        const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session)])) as any;
+        session.sessionId = String(res?.sessionId ?? '');
+        if (!session.sessionId) throw new Error('acp_session_missing');
+      }
+      await session.client.prompt(session.sessionId!, [{ type: 'text', text: prompt }]);
+      session.turns += 1;
+      session.lastUsedAt = this.now();
+      if (cfg.mode === 'observe') {
+        const text = (session.collect ?? []).join('').trim();
+        session.suggestion = text && text !== '<no_reply>' ? { text, at: this.now() } : null;
+      }
+      session.error = null;
+    } catch (e: any) {
+      session.error = String(e?.message || e);
+      this.log(`[agent] ${inst.id}/${chat} turn failed: ${session.error}`);
+    } finally {
+      session.busy = false;
+      session.collect = null;
+    }
+  }
+
+  private toPromptMessage(m: { local_id: number; ts: number; sender: string; sender_name: string; type: string; preview: string; is_self: boolean | null }): PromptMessage {
+    return {
+      local_id: m.local_id,
+      ts: m.ts,
+      sender: m.sender,
+      sender_name: m.sender_name || m.sender,
+      type: m.type,
+      preview: m.preview,
+      is_self: m.is_self,
+    };
+  }
+
+  private async coldStart(
+    inst: Instance,
+    chat: string,
+    chatName: string,
+    isGroup: boolean,
+    mode: 'observe' | 'auto',
+    promptOverride: string | undefined,
+    trigger: string,
+    batch: Array<{ local_id: number; ts: number; sender: string; sender_name: string; type: string; preview: string; is_self: boolean | null }>,
+  ): Promise<string> {
+    let history: PromptMessage[] = [];
+    try {
+      const args = [chat, '--limit', '20'];
+      if (inst.wxid) args.push('--account', inst.wxid);
+      const res = await msgdbQuery(inst, 'messages', args);
+      if (res.ok && Array.isArray((res as any).messages)) {
+        history = ((res as any).messages as any[]).slice().reverse().map((m) => ({
+          local_id: Number(m.local_id),
+          ts: Number(m.create_time ?? m.ts ?? 0),
+          sender: String(m.sender ?? ''),
+          sender_name: String(m.sender_name ?? m.sender ?? ''),
+          type: String(m.type ?? 'text'),
+          preview: String(m.preview ?? m.text ?? ''),
+          is_self: inst.wxid ? String(m.sender ?? '') === inst.wxid : null,
+        }));
+      }
+    } catch {
+      /* 没有历史也能继续 */
+    }
+    if (!history.length) history = batch.map((m) => this.toPromptMessage(m));
+    return buildColdStart({
+      mode,
+      instanceName: inst.name,
+      chat,
+      chatName,
+      isGroup,
+      username: chat,
+      now: new Date(this.now()),
+      messages: history,
+      promptOverride,
+      trigger,
+    });
+  }
+
+  private mcpServer(inst: Instance, session: ChatSession): AcpMcpServer {
+    const created = this.agentSessions.create({
+      instance: inst.id,
+      wxid: inst.wxid ?? '',
+      chat: session.chat,
+      mode: session.mode,
+    });
+    session.sid = created.scope.sid;
+    const token = created.token;
+    const url = (process.env.WOC_AGENT_MCP_URL || 'http://woc-panel:8080/mcp').trim();
+    return {
+      type: 'http',
+      name: 'woc',
+      url,
+      headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+    };
+  }
+
+  private async openSession(
+    inst: Instance,
+    chat: string,
+    isGroup: boolean,
+    mode: 'observe' | 'auto',
+  ): Promise<ChatSession | null> {
+    const key = this.key(inst.id, chat);
+    let container: any = null;
+    try {
+      const network = await ensureAgentNetwork();
+      const image = (process.env.WOC_AGENT_IMAGE || 'woc-agent-opencode:dev').trim();
+      const command = (process.env.WOC_AGENT_ACP_CMD || 'opencode acp').trim();
+      container = await dockerClient.createContainer({
+        Image: image,
+        Cmd: ['sh', '-lc', `export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH; ${command}`],
+        User: '10001:10001',
+        WorkingDir: '/home/agent',
+        Env: [
+          'HOME=/home/agent',
+          'NPM_CONFIG_CACHE=/tmp/npm-cache',
+          'OPENCODE_DISABLE_AUTOUPDATE=1',
+        ],
+        AttachStdin: true,
+        AttachStdout: true,
+        AttachStderr: true,
+        OpenStdin: true,
+        StdinOnce: false,
+        Tty: false,
+        Labels: {
+          'woc.agent': '1',
+          'woc.agent.instance': inst.id,
+          'woc.agent.chat': createHash('sha256').update(chat).digest('hex').slice(0, 16),
+        },
+        HostConfig: {
+          AutoRemove: false,
+          ReadonlyRootfs: true,
+          Tmpfs: {
+            '/tmp': 'rw,size=512m,uid=10001,gid=10001,mode=1777',
+            '/home/agent': 'rw,size=256m,uid=10001,gid=10001,mode=0700',
+          },
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges'],
+          NetworkMode: network,
+          Memory: 1024 * 1024 * 1024,
+          PidsLimit: 256,
+        },
+      });
+      await container.start();
+      const stream: any = await container.attach({ stream: true, stdin: true, stdout: true, stderr: true, hijack: true });
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      dockerClient.modem.demuxStream(stream, stdout, stderr);
+      stderr.on('data', (d: Buffer) => {
+        const line = d.toString('utf8').trim();
+        if (line) this.log(`[agent:${inst.id}/${chat}] ${line.slice(0, 300)}`);
+      });
+      const session: ChatSession = {
+        chat, isGroup, mode,
+        sid: '', client: null as any, container,
+        sessionId: null,
+        startedAt: this.now(),
+        lastUsedAt: this.now(),
+        turns: 0,
+        busy: false,
+        collect: null,
+        suggestion: null,
+        error: null,
+      };
+      const client = new AcpClient(stdout, stream, {
+        requestPermission: (req) => {
+          const text = JSON.stringify(req.toolCall ?? {});
+          if (!/woc_|tools\.woc/.test(text)) return null;
+          return req.options?.[0]?.optionId ?? null;
+        },
+        onNotification: (method, params) => {
+          if (method !== 'session/update') return;
+          const update = (params as any)?.update;
+          if (update?.sessionUpdate === 'agent_message_chunk' && update?.content?.type === 'text' && session.collect) {
+            session.collect.push(String(update.content.text ?? ''));
+          }
+        },
+        timeoutMs: 120_000,
+        log: (line) => this.log(`[agent:${inst.id}/${chat}] ${line}`),
+      });
+      session.client = client;
+      await client.initialize();
+      this.sessions.set(key, session);
+      this.log(`[agent] started ${inst.id}/${chat} (${mode})`);
+      return session;
+    } catch (e: any) {
+      if (container) await container.remove({ force: true }).catch(() => {});
+      this.log(`[agent] ${inst.id}/${chat} start failed: ${String(e?.message || e)}`);
+      return null;
+    }
+  }
+
+  private async closeSession(key: string, session: ChatSession): Promise<void> {
+    this.sessions.delete(key);
+    if (session.sid) this.agentSessions.revoke(session.sid);
+    try { session.client?.close(); } catch { /* ignore */ }
+    if (session.container) await session.container.remove({ force: true }).catch(() => {});
+  }
+
+  private async reapIdle(): Promise<void> {
+    const ts = this.now();
+    for (const [key, session] of this.sessions) {
+      const idle = ts - session.lastUsedAt > IDLE_MS;
+      const old = ts - session.startedAt > MAX_AGE_MS || session.turns >= MAX_TURNS;
+      if (idle || old) await this.closeSession(key, session);
+    }
+  }
+}

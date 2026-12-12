@@ -196,6 +196,32 @@ export async function inspectSelf(): Promise<any | null> {
   return null;
 }
 
+// 智能体专用网络：agent 容器只接这个网，面板以 woc-panel 别名接进来。
+// 幂等：网络已存在就复用；面板已经在里面就跳过 connect。
+export async function ensureAgentNetwork(): Promise<string> {
+  const name = (process.env.WOC_AGENT_NETWORK || 'woc-agents').trim() || 'woc-agents';
+  try {
+    await docker.getNetwork(name).inspect();
+  } catch {
+    await docker.createNetwork({ Name: name, Driver: 'bridge', Labels: { 'woc.agent.network': '1' } });
+  }
+  const self = await inspectSelf();
+  if (self?.Id) {
+    const net = docker.getNetwork(name);
+    try {
+      const info = await net.inspect();
+      const connected = Object.values(info.Containers || {}).some((c: any) => c?.Name === self.Name);
+      if (!connected) {
+        await net.connect({ Container: self.Id, EndpointConfig: { Aliases: ['woc-panel'] } });
+      }
+    } catch (e: any) {
+      // 并发启动时可能已被别的请求接上；其它错误照常抛出
+      if (!/already exists|already connected/i.test(String(e?.message || e))) throw e;
+    }
+  }
+  return name;
+}
+
 // 面板所在的网络（去掉 none/host），按名字排序。
 const netsOf = (self: any): string[] =>
   Object.keys(self?.NetworkSettings?.Networks || {})

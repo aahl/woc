@@ -40,6 +40,17 @@ export function instanceAppType(i: Instance): AppType {
   return i.appType && APP_TYPES.includes(i.appType) ? i.appType : 'wechat';
 }
 
+export type AgentChatMode = 'off' | 'observe' | 'auto';
+
+// 单个会话的智能体配置（doc/agent.md §8）。只存和默认不同的字段。
+export interface AgentChatConfig {
+  mode: AgentChatMode;
+  keywords?: string[];
+  promptOverride?: string;
+  model?: string;
+  cooldownSec?: number;
+}
+
 export interface Instance {
   id: string; // 短 id，用于容器/卷命名
   name: string; // 显示名
@@ -61,6 +72,12 @@ export interface Instance {
   // 实例绑定的微信账号：不带目录后缀的 wxid（doc/agent.md §5.2）。
   // 未启用智能体或还没绑定时为空。
   wxid?: string;
+  // 智能体总开关；关闭时所有会话都不触发。
+  agentEnabled?: boolean;
+  // 实例默认提示词；会话可以用 promptOverride 覆盖。
+  agentPrompt?: string;
+  // 按 username 的会话配置；不存在的会话默认 off。
+  agentChats?: Record<string, AgentChatConfig>;
   // 容器还没建成功时的原因（#129）：创建/重试创建失败时写入，建成后清除。有值时面板启动不再自动重试
   // （重试多半又要拉镜像，会把面板开始监听拖上好几分钟），卡片显示「创建失败」等管理员点重试。
   // 创建开始时先写一个「未完成」占位：面板在创建途中重启时，重启后能看出这次创建没完成，而不是一个无解释的「未创建」。
@@ -268,6 +285,7 @@ export function publicInstance(i: Instance) {
     memSoftLimitMB: i.memSoftLimitMB,
     memHardLimitMB: i.memHardLimitMB,
     wxid: i.wxid ?? null,
+    agentEnabled: i.agentEnabled === true,
   };
 }
 
@@ -310,6 +328,104 @@ export function setInstanceWxid(id: string, wxid: string | null) {
   }
   persist();
   return publicInstance(inst);
+}
+
+export function setInstanceAgentEnabled(id: string, enabled: boolean) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  if (enabled && !inst.wxid) throw new Error('先绑定实例账号再启用智能体');
+  if (enabled) inst.agentEnabled = true;
+  else delete inst.agentEnabled;
+  persist();
+  return publicInstance(inst);
+}
+
+export interface InstanceAgentConfig {
+  enabled: boolean;
+  wxid: string | null;
+  prompt: string | null;
+  chats: Record<string, AgentChatConfig>;
+}
+
+export function getInstanceAgentConfig(id: string): InstanceAgentConfig {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  return {
+    enabled: inst.agentEnabled === true,
+    wxid: inst.wxid ?? null,
+    prompt: inst.agentPrompt ?? null,
+    chats: { ...(inst.agentChats ?? {}) },
+  };
+}
+
+export function setInstanceAgentPrompt(id: string, prompt: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const v = (prompt ?? '').trim();
+  if (!v) {
+    delete inst.agentPrompt;
+  } else {
+    if (v.length > 16 * 1024) throw new Error('提示词不能超过 16 KB');
+    inst.agentPrompt = v;
+  }
+  persist();
+  return publicInstance(inst);
+}
+
+export function setInstanceAgentChat(
+  id: string,
+  username: string,
+  patch: Partial<Omit<AgentChatConfig, 'mode'>> & { mode?: AgentChatMode },
+) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const user = (username ?? '').trim();
+  if (!user || user.length > 256 || /[\u0000-\u001f\u007f]/.test(user)) throw new Error('username 不合法');
+  const prev = inst.agentChats?.[user];
+  const mode = patch.mode ?? prev?.mode ?? 'off';
+  if (mode !== 'off' && mode !== 'observe' && mode !== 'auto') throw new Error('模式只能是 off / observe / auto');
+  const next: AgentChatConfig = { mode };
+
+  const keywords = patch.keywords ?? prev?.keywords;
+  if (keywords !== undefined) {
+    if (!Array.isArray(keywords) || keywords.length > 20) throw new Error('关键词最多 20 个');
+    const cleaned: string[] = [];
+    for (const raw of keywords) {
+      if (typeof raw !== 'string') throw new Error('关键词必须是字符串');
+      const word = raw.trim();
+      if (word.length < 2 || word.length > 32) throw new Error('关键词长度需为 2-32 个字符');
+      if (!cleaned.includes(word)) cleaned.push(word);
+    }
+    if (cleaned.length) next.keywords = cleaned;
+  }
+
+  const prompt = patch.promptOverride ?? prev?.promptOverride;
+  if (prompt !== undefined) {
+    const v = prompt.trim();
+    if (v.length > 16 * 1024) throw new Error('会话提示词不能超过 16 KB');
+    if (v) next.promptOverride = v;
+  }
+
+  const model = patch.model ?? prev?.model;
+  if (model !== undefined) {
+    const v = model.trim();
+    if (v.length > 128 || /[\u0000-\u001f\u007f]/.test(v)) throw new Error('模型名不合法');
+    if (v) next.model = v;
+  }
+
+  const cooldown = patch.cooldownSec ?? prev?.cooldownSec;
+  if (cooldown !== undefined) {
+    if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 3600) throw new Error('冷却需为 0-3600 秒');
+    if (cooldown) next.cooldownSec = cooldown;
+  }
+
+  const sparse = Object.keys(next).some((key) => key !== 'mode') || next.mode !== 'off';
+  if (!inst.agentChats) inst.agentChats = {};
+  if (sparse) inst.agentChats[user] = next;
+  else delete inst.agentChats[user];
+  if (inst.agentChats && Object.keys(inst.agentChats).length === 0) delete inst.agentChats;
+  persist();
+  return { instance: publicInstance(inst), chat: sparse ? next : null };
 }
 
 export function listInstances() {
