@@ -199,6 +199,12 @@ token claims = { v:1, sid, gen, exp }
 
 `is_self` 与账号绑定是两层：`is_self` 只判断「这条消息是不是当前读的这个库的主人发的」，切号不会把它变成 `null`，也不会自动修正；账号是否还是绑定的那个，由本节的状态负责。
 
+实现约定：
+
+- 面板启动时给已绑定的实例重建水位（不探测历史）；之后每 60 秒跑一次 `msgdb accounts`，间隔可用 `WOC_AGENT_ACCOUNT_POLL_MS` 调。
+- 发现可疑 → 队列进入实例级暂停：拒绝新任务、已排队任务不派发；`GET /api/admin/instances/:id/agent/account` 查状态，`POST .../agent/account/confirm` 重新探测并建立新水位后恢复。
+- 守卫状态只在内存：面板重启后旧水位丢失，停机期间发生的切号不会被追溯；重启后没有新触发，风险窗口有限。
+
 ## 6. 触发
 
 | 项 | 默认 |
@@ -367,7 +373,7 @@ chat.model ? chat.model : agent 自己的默认
 
 - `/opt/agents` 只读挂载；`PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH`。
 - `NPM_CONFIG_CACHE=/tmp/npm-cache`（tmpfs，可写）；agent 临时 `npx` 新包走这里，退出即清。
-- 启动时 `sh -lc "$acpCommand"`；`acpCommand` 可以是 `opencode acp`、绝对路径、`python -m ...`，不再限制 `npx`。
+- 启动时 `sh -lc 'export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH; <acpCommand>'`；登录 shell 会重置镜像 ENV 里的 PATH，所以必须显式补一次。`acpCommand` 可以是 `opencode acp`、绝对路径、`python -m ...`，不再限制 `npx`。
 
 **共享边界**
 
@@ -380,8 +386,8 @@ chat.model ? chat.model : agent 自己的默认
 
 - `--user 10001:10001`
 - `--read-only`
-- `--tmpfs /tmp:rw,size=512m`
-- `--tmpfs /home/agent:rw,size=256m`
+- `--tmpfs /tmp:rw,size=512m,uid=10001,gid=10001,mode=1777`
+- `--tmpfs /home/agent:rw,size=256m,uid=10001,gid=10001,mode=0700`（tmpfs 挂上去会盖住镜像里的属主，必须显式给 uid/gid）
 - `--cap-drop ALL`
 - `--security-opt no-new-privileges`
 - `--network woc-agents`
@@ -538,6 +544,13 @@ chat.model ? chat.model : agent 自己的默认
 | 5 | 自激与游标 | 修复后的三态 `is_self` 让 agent 自己的消息不触发；`null` 不触发；断线/重启后游标续读，不跳消息 |
 | 6 | 预装与只读树 | 预装后断网启动 agent；会话只读挂载 `/opt/agents`；临时 `npx` 只写 `/tmp/npm-cache` |
 | 7 | 账号绑定 | `msgdb accounts` 在真实实例上列出数据账号、登录记录和缓存；单账号自动绑定、多账号要求确认；切号后标 `account_suspect`，触发和队列同时暂停 |
+
+### 本机已完成的 P0 验证（2026-12-11）
+
+- 沙箱：`woc-agent:dev` 非 root、只读根、`/tmp` 与家目录 tmpfs、无 `docker.sock`、`touch /x` 被拒。
+- ACP：容器内 `opencode acp` 完成 `initialize`（protocolVersion 1）→ `session/new` → `session/prompt`；stdout 只有 ACP 帧。
+- 真实面板 `/mcp`：把 `http://<宿主局域网 IP>:36080/mcp` 作为 HTTP MCP 传入，agent 依次调用 `woc_list_instances`、`woc_list_chats`、`woc_get_messages` 并拿到真实数据；`Authorization` 头被正确带上。
+- 未完成：真实面板上的 scoped token 联调（运行中的面板镜像还是旧代码）；这条要用新面板镜像再跑一次。
 
 ### B. 依赖模型
 

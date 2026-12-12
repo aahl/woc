@@ -2622,7 +2622,15 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
     }
   };
 
-  return { tools: activeTools, instructions, callTool, close: () => { closing = true; queue.close(); } };
+  return {
+    tools: activeTools,
+    instructions,
+    callTool,
+    close: () => { closing = true; queue.close(); },
+    suspend: (instanceId: string, reason: string) => queue.suspend(instanceId, reason),
+    resumeSuspended: (instanceId: string) => queue.resumeSuspended(instanceId),
+    suspension: (instanceId: string) => queue.suspension(instanceId),
+  };
 }
 
 // MCP_EDITOR_MAX_DIFF_PIXELS: optional calibration override for the editor fingerprint tolerance.
@@ -2643,7 +2651,15 @@ function agentInstructions(scope: AgentScope): string {
 export function registerMcp(
   app: FastifyInstance,
   deps: McpDeps,
-): { enabled: boolean; allowWrite: boolean; allowDbRead: boolean; agentSessions: AgentSessions | null } {
+): {
+  enabled: boolean;
+  allowWrite: boolean;
+  allowDbRead: boolean;
+  agentSessions: AgentSessions | null;
+  suspendAgentSends?: (instanceId: string, reason: string) => void;
+  resumeAgentSends?: (instanceId: string) => void;
+  agentSendSuspension?: (instanceId: string) => string | null;
+} {
   const token = (deps.authToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
   const allowWrite = deps.allowWrite !== undefined ? deps.allowWrite === true : process.env.MCP_ALLOW_WRITE === '1';
   const allowDbRead = deps.allowDbRead !== undefined ? deps.allowDbRead === true : process.env.MCP_ALLOW_DB_READ === '1';
@@ -2778,5 +2794,13 @@ export function registerMcp(
       (allowWrite ? `, editorMaxDiffPixels=${editorMaxDiffPixels}` : '') +
       ')',
   );
-  return { enabled: true, allowWrite, allowDbRead, agentSessions };
+  return {
+    enabled: true,
+    allowWrite,
+    allowDbRead,
+    agentSessions,
+    suspendAgentSends: runner.suspend,
+    resumeAgentSends: runner.resumeSuspended,
+    agentSendSuspension: runner.suspension,
+  };
 }

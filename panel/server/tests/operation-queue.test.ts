@@ -147,3 +147,39 @@ test('a send waiting on the global limiter reports the remaining delay without r
     queue.close();
   }
 });
+
+test('suspended instance rejects new jobs and pauses pending dispatch until resumed', async () => {
+  const queue = new OperationQueue(Date.now, () => undefined);
+  const gate = Promise.withResolvers<QueueAttempt>();
+  const starts: string[] = [];
+  try {
+    queue.suspend('a', 'account_suspect');
+    const rejected = queue.enqueue('a', 'open', 0, undefined, () => ({
+      ok: true,
+      run: async () => { starts.push('rejected'); return opened; },
+    }));
+    assert.equal(rejected.ok, false);
+    if (rejected.ok === false) assert.equal(rejected.error, 'account_suspect');
+    assert.equal(queue.suspension('a'), 'account_suspect');
+
+    queue.resumeSuspended('a');
+    const first = enqueue(queue, 'a', () => { starts.push('first'); return gate.promise; });
+    enqueue(queue, 'a', async () => { starts.push('second'); return opened; });
+    await setImmediate();
+    assert.deepEqual(starts, ['first']);
+
+    queue.suspend('a', 'account_suspect');
+    gate.resolve(opened);
+    await setImmediate();
+    assert.deepEqual(starts, ['first'], '暂停期间不能派发下一条');
+    const paused = queue.status('a', first);
+    assert.ok('state' in paused);
+
+    queue.resumeSuspended('a');
+    await setImmediate();
+    assert.deepEqual(starts, ['first', 'second']);
+  } finally {
+    gate.resolve(opened);
+    queue.close();
+  }
+});

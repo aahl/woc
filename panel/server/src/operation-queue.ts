@@ -50,6 +50,8 @@ export class OperationQueue {
   private readonly jobs = new Map<string, Job>();
   private readonly finished = new Map<string, Job>();
   private readonly requests = new Map<string, Map<string, Job>>();
+  // 实例级暂停：账号可疑时停止派发新任务，已排队任务保留，人工确认后恢复。
+  private readonly suspended = new Map<string, string>();
   private active = 0;
   private running = 0;
   private bytes = 0;
@@ -62,6 +64,8 @@ export class OperationQueue {
   enqueue(instanceId: string, kind: Kind, bytes: number, request: Job['request'], admit: () => Admission): JobView | QueueError {
     this.expire();
     if (this.closed) return { ok: false, error: 'queue_closed' };
+    const suspension = this.suspended.get(instanceId);
+    if (suspension) return { ok: false, error: suspension };
     const existing = request && this.requests.get(instanceId)?.get(request.key);
     if (request && existing) {
       if (existing.request?.digest !== request.digest) return { ok: false, error: 'request_id_conflict' };
@@ -104,7 +108,22 @@ export class OperationQueue {
       blocked_reason: queue?.blocked?.status.state === 'blocked' ? queue.blocked.status.error : null,
       running_job_id: queue?.running?.job_id ?? null,
       head_job_id: queue?.pending[0]?.job_id ?? null, ...this.headWait(queue),
-      queued_job_ids: queue?.pending.map((job) => job.job_id) ?? [] };
+      queued_job_ids: queue?.pending.map((job) => job.job_id) ?? [],
+      suspended: this.suspended.get(instanceId) ?? null };
+  }
+
+  suspend(instanceId: string, reason: string): void {
+    this.suspended.set(instanceId, reason);
+    this.schedule();
+  }
+
+  resumeSuspended(instanceId: string): void {
+    this.suspended.delete(instanceId);
+    this.schedule();
+  }
+
+  suspension(instanceId: string): string | null {
+    return this.suspended.get(instanceId) ?? null;
   }
 
   cancel(instanceId: string, jobId: string): JobView | QueueError {
@@ -136,6 +155,7 @@ export class OperationQueue {
     this.closed = true;
     clearTimeout(this.timer);
     this.instances.clear();
+    this.suspended.clear();
     this.jobs.clear();
     this.finished.clear();
     this.requests.clear();
@@ -218,10 +238,9 @@ export class OperationQueue {
     this.expire();
     clearTimeout(this.timer);
     let next = Infinity;
-    for (const queue of this.instances.values()) {
+    for (const [instanceId, queue] of this.instances) {
       const job = queue.pending[0];
-      if (!job) continue;
-      if (!queue.running && !queue.blocked && this.running < MAX_RUNNING) {
+      if (job && !this.suspended.has(instanceId) && !queue.running && !queue.blocked && this.running < MAX_RUNNING) {
         const delay = Math.max((queue.retry?.at ?? 0) - this.now(), this.dispatchWait(job.kind)?.retryAfterMs ?? 0);
         if (delay <= 0) {
           queue.pending.shift();

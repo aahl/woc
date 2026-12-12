@@ -129,6 +129,7 @@ import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdat
 import { triggerSelfUpdate } from './self-update.js';
 import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
+import { AccountGuard } from './agent-account.js';
 import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
 import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
@@ -781,7 +782,7 @@ app.get('/api/admin/instances/:id/agent/accounts', async (req, reply) => {
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   const probe = await msgdbAccounts(inst);
   if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
-  return { probe };
+  return { probe, guard: accountGuard.status(inst.id) };
 });
 
 // 绑定/清除智能体使用的账号（仅管理员）：wxid 是不带目录后缀的微信账号。
@@ -793,7 +794,10 @@ app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
   const body = (req.body as any) ?? {};
   if (body.wxid === null) {
     try {
-      return { instance: setInstanceWxid(inst.id, null) };
+      const instance = setInstanceWxid(inst.id, null);
+      accountGuard.clear(inst.id);
+      mcpRuntime?.resumeAgentSends?.(inst.id);
+      return { instance };
     } catch (e: any) {
       return reply.code(400).send({ error: e?.message || '清除账号失败' });
     }
@@ -812,10 +816,42 @@ app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
     return reply.code(400).send({ error: 'account_ambiguous', message: '同一个 wxid 对应多个数据目录，先清理历史目录' });
   }
   try {
-    return { instance: setInstanceWxid(inst.id, wxid), probe };
+    const instance = setInstanceWxid(inst.id, wxid);
+    accountGuard.bind(inst.id, wxid);
+    mcpRuntime?.resumeAgentSends?.(inst.id);
+    return { instance, probe, guard: accountGuard.status(inst.id) };
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '绑定账号失败' });
   }
+});
+
+// 账号状态（仅管理员）：不探测，只看当前绑定和可疑标记。
+app.get('/api/admin/instances/:id/agent/account', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return {
+    wxid: inst.wxid ?? null,
+    guard: accountGuard.status(inst.id),
+    suspended: mcpRuntime?.agentSendSuspension?.(inst.id) ?? null,
+  };
+});
+
+// 人工确认账号（仅管理员）：重新探测并建立新水位，解除发送暂停。
+app.post('/api/admin/instances/:id/agent/account/confirm', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!inst.wxid) return reply.code(400).send({ error: '实例还没有绑定账号' });
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  const matched = (probe.data_accounts ?? []).filter((a) => a.wxid === inst.wxid);
+  if (matched.length !== 1) {
+    return reply.code(400).send({ error: matched.length ? 'account_ambiguous' : 'account_not_found' });
+  }
+  const guard = accountGuard.bind(inst.id, inst.wxid);
+  mcpRuntime?.resumeAgentSends?.(inst.id);
+  return { guard, probe };
 });
 
 // 重置实例的设备 machine-id（仅管理员）：滚一个全新的唯一设备身份并重启实例。
@@ -2174,6 +2210,8 @@ app.all('/desktop/:id/*', desktopHandler);
 
 // ---------- 事件流（GET /api/events）：共用 MCP token，跟随读侧开关 MCP_ALLOW_DB_READ；关着返回 404 ----------
 const MCP_TOKEN = (process.env.MCP_AUTH_TOKEN ?? '').trim();
+const accountGuard = new AccountGuard();
+let mcpRuntime: ReturnType<typeof registerMcp> | null = null;
 registerEventStream(app, {
   enabled: process.env.MCP_ALLOW_DB_READ === '1' && MCP_TOKEN !== '',
   token: MCP_TOKEN,
@@ -2191,7 +2229,7 @@ registerEventStream(app, {
 });
 
 // ---------- MCP 端点（POST /mcp）：没设 MCP_AUTH_TOKEN 时不注册；写工具另需 MCP_ALLOW_WRITE=1（见 mcp.ts） ----------
-registerMcp(app, {
+mcpRuntime = registerMcp(app, {
   authToken: MCP_TOKEN || undefined,
   mcpToken: MCP_TOKEN || undefined,
   allowedHosts: ALLOWED_HOSTS,
@@ -2234,6 +2272,31 @@ registerMcp(app, {
   },
   hasActiveSession: (id) => hasActiveSession(id),
 });
+
+// 启动时给已有绑定建立水位；之后每 60 秒探测一次，发现换号就暂停发送。
+for (const inst of listInstances()) {
+  if (inst.wxid) accountGuard.bind(inst.id, inst.wxid);
+}
+const ACCOUNT_POLL_MS = Math.max(15_000, Number(process.env.WOC_AGENT_ACCOUNT_POLL_MS || 60_000));
+async function pollAgentAccounts(): Promise<void> {
+  for (const inst of listInstances()) {
+    if (!inst.wxid) continue;
+    const before = accountGuard.status(inst.id).state;
+    try {
+      const probe = await msgdbAccounts(inst);
+      if (!probe.ok) continue;
+      const status = accountGuard.observe(inst.id, probe);
+      if (status.state === 'suspect' && before !== 'suspect') {
+        mcpRuntime?.suspendAgentSends?.(inst.id, 'account_suspect');
+        appendPanelLog('WARN', `实例「${inst.name}」账号可疑：${status.reason}；已暂停发送，请人工确认`);
+      }
+    } catch {
+      // 实例停止/探测失败：下一轮再看
+    }
+  }
+}
+const accountPollTimer = setInterval(() => { void pollAgentAccounts(); }, ACCOUNT_POLL_MS);
+accountPollTimer.unref();
 
 // ---------- 静态 SPA + 前端路由回退 ----------
 await app.register(fstatic, { root: STATIC_DIR, wildcard: false, index: ['index.html'] });
