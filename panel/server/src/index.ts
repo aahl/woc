@@ -135,7 +135,7 @@ import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
 import { AccountGuard } from './agent-account.js';
 import { AgentManager } from './agent-manager.js';
-import { msgdbStatus, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
+import { msgdbStatus, msgdbQuery, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
 import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
   captureInstanceScreenshot,
@@ -843,6 +843,20 @@ app.get('/api/admin/instances/:id/agent/config', async (req, reply) => {
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '读取配置失败' });
   }
+});
+
+app.get('/api/admin/instances/:id/agent/chats', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!inst.wxid) return reply.code(400).send({ error: '先绑定实例账号' });
+  const args = ['--limit', '200', '--account', inst.wxid];
+  const res = await msgdbQuery(inst, 'chats', args);
+  if (!res.ok) return reply.code(409).send({ error: res.error || 'chats_failed', message: res.message });
+  return {
+    chats: (res as any).chats ?? [],
+    config: getInstanceAgentConfig(inst.id),
+  };
 });
 
 app.get('/api/admin/instances/:id/agent/sessions', async (req, reply) => {

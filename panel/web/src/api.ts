@@ -61,6 +61,64 @@ export const APP_PROFILES: Record<AppType, AppProfile> = {
   custom: { label: '自定义应用', needsInstall: true, enterHint: '', updateLabel: '更新' },
 };
 export const appProfile = (t?: AppType): AppProfile => APP_PROFILES[t ?? 'wechat'] ?? APP_PROFILES.wechat;
+export type AgentChatMode = 'off' | 'observe' | 'auto';
+export interface AgentChatConfig {
+  mode: AgentChatMode;
+  keywords?: string[];
+  promptOverride?: string;
+  model?: string;
+  cooldownSec?: number;
+}
+export interface AgentChatItem {
+  chat: string;
+  name: string;
+  is_group: boolean;
+  unread_count?: number;
+  summary?: string;
+}
+export interface InstanceAgentConfig {
+  enabled: boolean;
+  wxid: string | null;
+  prompt: string | null;
+  chats: Record<string, AgentChatConfig>;
+}
+export interface AgentAccountItem {
+  account: string;
+  wxid: string;
+  newest_db_mtime: number;
+  db_bytes: number;
+  login: boolean;
+}
+export interface AgentGuardStatus {
+  state: 'unbound' | 'ok' | 'suspect';
+  wxid: string | null;
+  reason: string | null;
+  since: number | null;
+}
+export interface AgentAccountsResult {
+  probe: { ok: boolean; data_accounts?: AgentAccountItem[]; login_accounts?: { wxid: string }[]; needs_choice?: boolean };
+  guard: AgentGuardStatus;
+}
+export interface AgentAccountStatus {
+  wxid: string | null;
+  guard: AgentGuardStatus;
+  suspended: string | null;
+}
+export interface AgentRuntimeStatus {
+  running: boolean;
+  last_poll_at: number | null;
+  last_error: string | null;
+  sessions: Array<{
+    chat: string;
+    mode: 'observe' | 'auto';
+    session_id: string | null;
+    turns: number;
+    started_at: number;
+    last_used_at: number;
+    suggestion: { text: string; at: number } | null;
+    error: string | null;
+  }>;
+}
 export interface PanelInstance {
   id: string;
   name: string;
@@ -444,6 +502,38 @@ export const api = {
   msgdbCaptureStart: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'POST' }),
   msgdbCapturePoll: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`),
   msgdbCaptureCancel: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'DELETE' }),
+
+  // ACP 智能体：账号探测/绑定、总开关、按会话配置、运行状态。仅管理员。
+  agentAccounts: (id: string) =>
+    req<AgentAccountsResult>(`/api/admin/instances/${id}/agent/accounts`),
+  agentAccountStatus: (id: string) =>
+    req<AgentAccountStatus>(`/api/admin/instances/${id}/agent/account`),
+  agentBindAccount: (id: string, wxid: string | null) =>
+    req<{ instance: PanelInstance; guard?: AgentGuardStatus }>(`/api/admin/instances/${id}/agent/account`, {
+      method: 'PUT',
+      body: JSON.stringify({ wxid }),
+    }),
+  agentConfirmAccount: (id: string) =>
+    req<{ guard: AgentGuardStatus }>(`/api/admin/instances/${id}/agent/account/confirm`, { method: 'POST' }),
+  agentConfig: (id: string) => req<InstanceAgentConfig>(`/api/admin/instances/${id}/agent/config`),
+  agentChats: (id: string) =>
+    req<{ chats: AgentChatItem[]; config: InstanceAgentConfig }>(`/api/admin/instances/${id}/agent/chats`),
+  agentSetEnabled: (id: string, enabled: boolean) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/enabled`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
+  agentSetPrompt: (id: string, prompt: string | null) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/prompt`, {
+      method: 'PUT',
+      body: JSON.stringify({ prompt }),
+    }),
+  agentSetChat: (id: string, username: string, patch: Partial<AgentChatConfig>) =>
+    req<{ chat: AgentChatConfig | null }>(`/api/admin/instances/${id}/agent/chats/${encodeURIComponent(username)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  agentSessions: (id: string) => req<AgentRuntimeStatus>(`/api/admin/instances/${id}/agent/sessions`),
 
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
   diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,

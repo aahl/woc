@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
-import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus, type CaptureState } from '../api';
+import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus, type CaptureState, type AgentChatItem, type AgentRuntimeStatus, type InstanceAgentConfig, type AgentAccountsResult } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
@@ -287,6 +287,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   const [volumeInst, setVolumeInst] = useState<InstanceWithStatus | null>(null); // 数据卷管理弹窗
   const [iconInst, setIconInst] = useState<InstanceWithStatus | null>(null); // 图标编辑弹窗
   const [msgdbInst, setMsgdbInst] = useState<InstanceWithStatus | null>(null); // 聊天记录读取弹窗
+  const [agentInst, setAgentInst] = useState<InstanceWithStatus | null>(null); // 智能体弹窗
   const [acting, setActing] = useState<Record<string, string>>({}); // 实例 id → 进行中的动作文案（启动中/升级中…）
   // 管理页信息架构：实例 / 用户 / 系统 三个 Tab（此前 7 个区块一条长滚动，找东西全靠翻）。
   // 记住上次停留的 Tab（sessionStorage），升级轮询等跨 Tab 状态不受影响——Tab 只控制渲染。
@@ -651,6 +652,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
                     onVolume={() => setVolumeInst(inst)}
                     onIcon={() => setIconInst(inst)}
                     onMsgdb={() => setMsgdbInst(inst)}
+                    onAgent={() => setAgentInst(inst)}
                   />
                 ))}
               </ul>
@@ -919,6 +921,13 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
         <VolumeManager inst={volumeInst} onClose={() => setVolumeInst(null)} onChanged={load} />
       )}
       {msgdbInst && <MsgdbPanel inst={msgdbInst} onClose={() => setMsgdbInst(null)} />}
+      {agentInst && (
+        <AgentPanel
+          inst={agentInst}
+          onClose={() => setAgentInst(null)}
+          onChanged={() => load()}
+        />
+      )}
       {iconInst && (
         <InstanceIconEditor
           inst={iconInst}
@@ -1265,6 +1274,204 @@ function ResetPassword({ user, onClose, onDone }: { user: PanelUser; onClose: ()
 // soft：超过且无人在远程会话时主动重启（柔和自愈，不打扰）
 // hard：超过即强制重启（无视会话，防止 OOM）
 // 留空 = 使用面板全局默认（来自 env）。
+// 智能体弹窗：实例账号绑定、总开关、按会话模式、观察模式的建议回复。
+function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; onClose: () => void; onChanged: () => void }) {
+  const [cfg, setCfg] = useState<InstanceAgentConfig | null>(null);
+  const [accounts, setAccounts] = useState<AgentAccountsResult | null>(null);
+  const [chats, setChats] = useState<AgentChatItem[]>([]);
+  const [runtime, setRuntime] = useState<AgentRuntimeStatus | null>(null);
+  const [pick, setPick] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const [loaded, setLoaded] = useState(false);
+
+  const refresh = async () => {
+    setErr('');
+    try {
+      const c = await api.agentConfig(inst.id);
+      setCfg(c);
+      setPrompt(c.prompt ?? '');
+      if (c.wxid) {
+        setAccounts(null);
+        try {
+          const ch = await api.agentChats(inst.id);
+          setChats(ch.chats);
+          setCfg(ch.config);
+        } catch (e: any) {
+          setChats([]);
+          setErr(e?.message || '会话列表读取失败，实例可能已停止');
+        }
+      } else {
+        setChats([]);
+        const a = await api.agentAccounts(inst.id);
+        setAccounts(a);
+        const list = a.probe.data_accounts ?? [];
+        if (list.length === 1) setPick(list[0].wxid);
+      }
+      try {
+        setRuntime(await api.agentSessions(inst.id));
+      } catch {
+        setRuntime(null);
+      }
+      setLoaded(true);
+    } catch (e: any) {
+      setErr(e?.message || '读取失败');
+      setLoaded(true);
+    }
+  };
+
+  useEffect(() => { void refresh(); }, []);
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(label);
+    setErr('');
+    try {
+      await fn();
+      await refresh();
+      onChanged();
+    } catch (e: any) {
+      setErr(e?.message || '操作失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const guard = accounts?.guard;
+  const sessionOf = (chat: string) => runtime?.sessions.find((s) => s.chat === chat);
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="card modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 760, maxHeight: '86vh', overflow: 'auto' }}>
+        <h2>智能体 · {inst.name}</h2>
+        {!loaded ? (
+          <div className="muted small" style={{ padding: '14px 0' }}>读取中…</div>
+        ) : !cfg ? (
+          <div className="error">{err || '读取失败'}</div>
+        ) : (
+          <>
+            <div className="field-label">实例账号</div>
+            {cfg.wxid ? (
+              <div className="muted small" style={{ lineHeight: 1.7 }}>
+                已绑定 <b>{cfg.wxid}</b>
+                {guard && guard.state === 'suspect' && (
+                  <span className="tag tag-warn" style={{ marginLeft: 6 }}>账号可疑：{guard.reason}</span>
+                )}
+                {!guard && <span className="tag tag-muted" style={{ marginLeft: 6 }}>启动后自动检测</span>}
+                <div style={{ marginTop: 6 }}>
+                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => run('confirm', () => api.agentConfirmAccount(inst.id))}>重新检测并确认</button>
+                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => run('unbind', () => api.agentBindAccount(inst.id, null))}>更换账号</button>
+                </div>
+              </div>
+            ) : accounts ? (
+              <>
+                <div className="muted small" style={{ lineHeight: 1.7 }}>
+                  选择这个实例实际登录的微信号。历史账号目录不影响选择；找不到或对应多个会拒绝。
+                </div>
+                {(accounts.probe.data_accounts ?? []).map((a) => (
+                  <label key={a.account} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
+                    <input type="radio" name="agent-wxid" checked={pick === a.wxid} onChange={() => setPick(a.wxid)} />
+                    <span><b>{a.wxid}</b> <span className="muted small">{a.login ? '有登录记录' : '无登录记录'} · 最近写入 {new Date(a.newest_db_mtime * 1000).toLocaleString()} · {fmtBytes(a.db_bytes)}</span></span>
+                  </label>
+                ))}
+                {!(accounts.probe.data_accounts ?? []).length && <div className="muted small">没有探测到数据账号，先确认实例已登录并同步过。</div>}
+                <div style={{ marginTop: 10 }}>
+                  <button type="button" className="btn" disabled={!pick || !!busy} onClick={() => run('bind', () => api.agentBindAccount(inst.id, pick))}>绑定这个账号</button>
+                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => run('probe', async () => { const a = await api.agentAccounts(inst.id); setAccounts(a); })}>重新探测</button>
+                </div>
+              </>
+            ) : (
+              <div className="muted small">账号探测失败，请确认实例在运行。</div>
+            )}
+
+            <div className="field-label" style={{ marginTop: 18 }}>总开关</div>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              <button
+                type="button"
+                className={cfg.enabled ? 'btn' : 'btn'}
+                disabled={!cfg.wxid || !!busy || guard?.state === 'suspect'}
+                onClick={() => run('toggle', () => api.agentSetEnabled(inst.id, !cfg.enabled))}
+              >
+                {busy === 'toggle' ? '保存中…' : cfg.enabled ? '停用智能体' : '启用智能体'}
+              </button>
+              <span className="muted small">{cfg.enabled ? '已启用；会话按下面的模式触发。' : '未启用。'}</span>
+            </div>
+
+            {cfg.wxid && (
+              <>
+                <div className="field-label" style={{ marginTop: 18 }}>默认提示词（留空用内置规则）</div>
+                <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="例如：你是这个群的客服助手，语气简洁…" />
+                <div style={{ marginTop: 6 }}>
+                  <button type="button" className="btn" disabled={!!busy} onClick={() => run('prompt', () => api.agentSetPrompt(inst.id, prompt.trim() || null))}>保存提示词</button>
+                </div>
+
+                <div className="field-label" style={{ marginTop: 18 }}>会话模式</div>
+                {!chats.length && <div className="muted small">没有读到会话。先同步聊天记录，或实例未运行时稍后再试。</div>}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {chats.map((ch) => {
+                    const conf = cfg.chats[ch.chat] ?? { mode: 'off' as const };
+                    const sess = sessionOf(ch.chat);
+                    return (
+                      <div key={ch.chat} style={{ padding: '8px 0', borderBottom: '1px solid rgba(0,0,0,.06)' }}>
+                        <div style={{ display: 'flex', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+                          <div style={{ minWidth: 0 }}>
+                            <b>{ch.name || ch.chat}</b>
+                            <span className="muted small"> {ch.is_group ? '群' : '私聊'} · {ch.chat}</span>
+                            {sess?.error && <span className="tag tag-warn" style={{ marginLeft: 6 }}>出错</span>}
+                            {sess?.suggestion && <span className="tag tag-muted" style={{ marginLeft: 6 }}>有建议回复</span>}
+                          </div>
+                          <select
+                            className="input"
+                            style={{ width: 110, flex: '0 0 auto' }}
+                            value={conf.mode}
+                            disabled={!!busy}
+                            onChange={(e) => run(`mode:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { mode: e.target.value as any }))}
+                          >
+                            <option value="off">关闭</option>
+                            <option value="observe">只观察</option>
+                            <option value="auto">自动回复</option>
+                          </select>
+                        </div>
+                        {conf.mode !== 'off' && (
+                          <div className="muted small" style={{ marginTop: 4 }}>
+                            关键词（逗号分隔，群聊用）：{conf.keywords?.join('、') || '无'}
+                            <button
+                              type="button"
+                              className="btn-text"
+                              disabled={!!busy}
+                              onClick={() => {
+                                const v = window.prompt('关键词，逗号分隔（留空清除）', conf.keywords?.join(',') ?? '');
+                                if (v === null) return;
+                                const keywords = v.split(',').map((x) => x.trim()).filter((x) => x.length >= 2);
+                                void run(`kw:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { keywords }));
+                              }}
+                            >编辑</button>
+                          </div>
+                        )}
+                        {sess?.suggestion && (
+                          <div className="muted small" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                            建议：{sess.suggestion.text}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {runtime?.last_error && <div className="muted small" style={{ marginTop: 8 }}>运行错误：{runtime.last_error}</div>}
+              </>
+            )}
+
+            {err && <div className="error" style={{ marginTop: 10 }}>{err}</div>}
+          </>
+        )}
+        <div className="modal-actions">
+          <button type="button" className="btn" onClick={onClose}>关闭</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function InstanceSecurity({ inst, onClose, onDone }: { inst: InstanceWithStatus; onClose: () => void; onDone: () => void }) {
   const { toast, confirm } = useUI();
   const [data, setData] = useState<import('../api').MemLimits | null>(null);
@@ -1523,6 +1730,7 @@ function InstanceAdminCard({
   onVolume,
   onIcon,
   onMsgdb,
+  onAgent,
 }: {
   inst: InstanceWithStatus;
   no: number;
@@ -1542,6 +1750,7 @@ function InstanceAdminCard({
   onVolume: () => void;
   onIcon: () => void;
   onMsgdb: () => void;
+  onAgent: () => void;
 }) {
   const wx = inst.wechat;
   const busy = BUSY_PHASES.includes(wx.phase);
@@ -1594,6 +1803,7 @@ function InstanceAdminCard({
     { label: '内存安全阈值', title: '内存阈值自愈', onClick: onSecurity },
     { label: '数据卷', title: '备份/恢复、上传 PC 微信数据、文件管理', onClick: onVolume },
     { label: '聊天记录读取', title: '只读：口令 / 状态 / 同步 / 清除', onClick: onMsgdb },
+    { label: '智能体', title: '绑定账号、启用会话、看建议回复', onClick: onAgent },
     { sep: true },
     { label: '删除实例', danger: true, onClick: onDelete },
   ];
