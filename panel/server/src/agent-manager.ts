@@ -17,6 +17,7 @@ import { AcpClient, type AcpMcpServer } from './agent-acp.js';
 import type { AgentSessions } from './agent-token.js';
 import { buildColdStart, buildTurnPrompt, type PromptMessage } from './agent-prompt.js';
 import { pickTrigger, type TriggerMessage } from './agent-trigger.js';
+import { AgentStateStore } from './agent-state.js';
 
 const IDLE_MS = 30 * 60_000;
 const MAX_AGE_MS = 6 * 60 * 60_000;
@@ -69,6 +70,7 @@ export class AgentManager {
     private readonly agentSessions: AgentSessions,
     private readonly now: () => number = () => Date.now(),
     log?: (line: string) => void,
+    private readonly state = new AgentStateStore(),
   ) {
     this.log = log ?? ((line) => console.log(line));
   }
@@ -95,21 +97,31 @@ export class AgentManager {
     };
     this.instances.set(inst.id, state);
     if (!chats.length) return;
-    // 先对齐游标，避免把启动前的历史消息全部回一遍；对齐失败就不启动，等人处理
-    try {
-      const aligned = await msgdbWatch(inst, chats.map((chat) => ({ chat, since: -1 })));
-      if (!aligned.ok || !aligned.chats) {
-        state.lastError = aligned.error || 'watch_failed';
+    // 有落盘游标就接着读；没有的会话才对齐到最新，避免把历史全部回一遍
+    const missing: string[] = [];
+    for (const chat of chats) {
+      const saved = this.state.cursor(inst.id, chat);
+      if (saved !== null) state.cursors.set(chat, saved);
+      else missing.push(chat);
+    }
+    if (missing.length) {
+      try {
+        const aligned = await msgdbWatch(inst, missing.map((chat) => ({ chat, since: -1 })));
+        if (!aligned.ok || !aligned.chats) {
+          state.lastError = aligned.error || 'watch_failed';
+          this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
+          return;
+        }
+        for (const chat of missing) {
+          const cursor = aligned.chats[chat]?.next_cursor ?? 0;
+          state.cursors.set(chat, cursor);
+          this.state.setCursor(inst.id, chat, cursor);
+        }
+      } catch (e: any) {
+        state.lastError = String(e?.message || e);
         this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
         return;
       }
-      for (const chat of chats) {
-        state.cursors.set(chat, aligned.chats[chat]?.next_cursor ?? 0);
-      }
-    } catch (e: any) {
-      state.lastError = String(e?.message || e);
-      this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
-      return;
     }
     const ms = Math.max(2000, Number(process.env.WOC_AGENT_POLL_MS || 5000));
     state.timer = setInterval(() => { void this.poll(inst.id); }, ms);
@@ -151,12 +163,60 @@ export class AgentManager {
         error: s.error,
       });
     }
+    const inst = state?.inst;
+    if (inst) {
+      for (const [chat, cfg] of this.configured(inst)) {
+        if (sessions.some((s) => s.chat === chat)) continue;
+        const suggestion = this.state.suggestion(instanceId, chat);
+        if (!suggestion) continue;
+        sessions.push({
+          chat,
+          mode: cfg.mode,
+          session_id: null,
+          turns: 0,
+          started_at: 0,
+          last_used_at: suggestion.at,
+          suggestion,
+          error: null,
+        });
+      }
+    }
     return {
       running: !!state,
       last_poll_at: state?.lastPollAt ?? null,
       last_error: state?.lastError ?? null,
       sessions,
     };
+  }
+
+  /** 面板启动时清掉上次残留的 agent 容器（容器不跨重启保留）。 */
+  async cleanupOrphans(): Promise<void> {
+    try {
+      const list = await dockerClient.listContainers({ all: true, filters: { label: ['woc.agent=1'] } });
+      for (const item of list) {
+        await dockerClient.getContainer(item.Id).remove({ force: true }).catch(() => {});
+      }
+      if (list.length) this.log(`[agent] removed ${list.length} orphan container(s)`);
+    } catch {
+      /* docker 不可用时跳过 */
+    }
+  }
+
+  async restartSession(instanceId: string, chat: string): Promise<void> {
+    const key = this.key(instanceId, chat);
+    const session = this.sessions.get(key);
+    if (session) await this.closeSession(key, session);
+  }
+
+  clearSuggestion(instanceId: string, chat: string): void {
+    const session = this.sessions.get(this.key(instanceId, chat));
+    if (session) session.suggestion = null;
+    this.state.setSuggestion(instanceId, chat, null);
+  }
+
+  async forget(instanceId: string): Promise<void> {
+    await this.stop(instanceId);
+    this.state.forget(instanceId);
   }
 
   private async poll(instanceId: string): Promise<void> {
@@ -181,6 +241,7 @@ export class AgentManager {
         if (!meta) continue;
         const batch = (res.messages ?? []).filter((m) => m.chat === chat);
         state.cursors.set(chat, meta.next_cursor);
+        this.state.setCursor(inst.id, chat, meta.next_cursor);
         if (!batch.length) continue;
         const isGroup = chat.includes('@chatroom');
         const nowSec = Math.floor(this.now() / 1000);
@@ -245,6 +306,7 @@ export class AgentManager {
       if (cfg.mode === 'observe') {
         const text = (session.collect ?? []).join('').trim();
         session.suggestion = text && text !== '<no_reply>' ? { text, at: this.now() } : null;
+        this.state.setSuggestion(inst.id, chat, session.suggestion);
       }
       session.error = null;
     } catch (e: any) {
@@ -395,7 +457,7 @@ export class AgentManager {
         turns: 0,
         busy: false,
         collect: null,
-        suggestion: null,
+        suggestion: this.state.suggestion(inst.id, chat),
         error: null,
       };
       const client = new AcpClient(stdout, stream, {

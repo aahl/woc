@@ -867,6 +867,26 @@ app.get('/api/admin/instances/:id/agent/sessions', async (req, reply) => {
   return agentManager.status(inst.id);
 });
 
+app.post('/api/admin/instances/:id/agent/sessions/:chat/restart', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled' });
+  const chat = decodeURIComponent(String((req.params as any).chat ?? ''));
+  await agentManager.restartSession(inst.id, chat);
+  return { ok: true };
+});
+
+app.delete('/api/admin/instances/:id/agent/sessions/:chat/suggestion', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled' });
+  const chat = decodeURIComponent(String((req.params as any).chat ?? ''));
+  agentManager.clearSuggestion(inst.id, chat);
+  return { ok: true };
+});
+
 app.put('/api/admin/instances/:id/agent/enabled', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
   const inst = findInstance((req.params as any).id);
@@ -978,6 +998,7 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
+  await agentManager?.forget(id);
   controlHolders.delete(id);
   currentViewers.delete(id);
   supersededViewers.delete(id);
@@ -2372,6 +2393,7 @@ mcpRuntime = registerMcp(app, {
 agentManager = mcpRuntime?.agentSessions
   ? new AgentManager(mcpRuntime.agentSessions, Date.now, (line) => appendPanelLog('INFO', line))
   : null;
+if (agentManager) await agentManager.cleanupOrphans();
 
 // 启动时给已有绑定建立水位；之后每 60 秒探测一次，发现换号就暂停发送。
 for (const inst of listInstances()) {

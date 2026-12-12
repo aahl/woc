@@ -534,6 +534,10 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   agentSessions: (id: string) => req<AgentRuntimeStatus>(`/api/admin/instances/${id}/agent/sessions`),
+  agentRestartSession: (id: string, chat: string) =>
+    req<{ ok: boolean }>(`/api/admin/instances/${id}/agent/sessions/${encodeURIComponent(chat)}/restart`, { method: 'POST' }),
+  agentClearSuggestion: (id: string, chat: string) =>
+    req<{ ok: boolean }>(`/api/admin/instances/${id}/agent/sessions/${encodeURIComponent(chat)}/suggestion`, { method: 'DELETE' }),
 
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
   diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,

@@ -1451,7 +1451,21 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
                         {sess?.suggestion && (
                           <div className="muted small" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>
                             建议：{sess.suggestion.text}
+                            <button
+                              type="button"
+                              className="btn-text"
+                              disabled={!!busy}
+                              onClick={() => run(`clear:${ch.chat}`, () => api.agentClearSuggestion(inst.id, ch.chat))}
+                            >清空</button>
                           </div>
+                        )}
+                        {sess?.session_id && (
+                          <button
+                            type="button"
+                            className="btn-text"
+                            disabled={!!busy}
+                            onClick={() => run(`restart:${ch.chat}`, () => api.agentRestartSession(inst.id, ch.chat))}
+                          >重启这个会话</button>
                         )}
                       </div>
                     );
