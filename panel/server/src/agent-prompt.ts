@@ -60,6 +60,7 @@ function rules(mode: 'observe' | 'auto', isGroup: boolean, username: string, now
       : `一轮最多 ${maxSends} 条，发完结束。`;
     lines.push(
       '- 要回复就调用 woc_queue_send，不要只在回答里写正文；' + sendLimit,
+      '- 一次收到多条消息时，按时间顺序逐条处理每一条需要回复的消息，不要只回最后一条。',
       '- 不需要回复时不要调用工具，直接结束。',
       '- queued/running 只是排队，不代表已发送；遇到 blocked 或不确定不要重试。',
     );
@@ -114,10 +115,11 @@ export function buildTurnPrompt(input: TurnInput): string {
   const reminder = mode === 'auto'
     ? `需要回复就调用 woc_queue_send（username 用上面这个），${limit}；不需要就结束。${media}`
     : '观察模式：把建议回复作为最终回答；不需要回复只输出 <no_reply>。';
+  const multi = messages.length > 1 ? `本次一次收到 ${messages.length} 条消息，请按时间顺序逐条处理，不要只回最后一条。\n` : '';
   return [
     `新消息（触发原因：${trigger}）：`,
     lines || '（无）',
     '',
-    `提醒：${reminder}${isGroup ? '群聊正文以“@对方昵称 ”开头。' : ''}不要超过 500 字。username=${username}`,
+    `${multi}提醒：${reminder}${isGroup ? '群聊正文以“@对方昵称 ”开头。' : ''}不要超过 500 字。username=${username}`,
   ].join('\n');
 }

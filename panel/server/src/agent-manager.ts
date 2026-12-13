@@ -24,6 +24,22 @@ const IDLE_MS = 30 * 60_000;
 const MAX_AGE_MS = 6 * 60 * 60_000;
 const MAX_TURNS = 40;
 const PREFIX_VOLUME = (process.env.WOC_AGENT_PREFIX_VOLUME || 'woc-agent-prefix').trim() || 'woc-agent-prefix';
+const MAX_PENDING_MESSAGES = 50;
+
+/** 忙的时候把新消息并到待处理批次，只保留最近 50 条。 */
+export function mergePendingMessages(
+  previous: WatchMessage[] | undefined,
+  batch: WatchMessage[],
+  limit = MAX_PENDING_MESSAGES,
+): WatchMessage[] {
+  return [...(previous ?? []), ...batch].slice(-limit);
+}
+
+interface PendingTurn {
+  messages: WatchMessage[];
+  trigger: string;
+  chatName: string;
+}
 
 interface ChatSession {
   chat: string;
@@ -42,6 +58,7 @@ interface ChatSession {
   collect: string[] | null;
   suggestion: { text: string; at: number } | null;
   error: string | null;
+  pending?: PendingTurn;
 }
 
 interface InstanceState {
@@ -64,6 +81,7 @@ export interface AgentSessionView {
   last_used_at: number;
   suggestion: { text: string; at: number } | null;
   error: string | null;
+  pending?: PendingTurn;
 }
 
 export class AgentManager {
@@ -304,11 +322,18 @@ export class AgentManager {
         lastTriggerAt: state.lastTriggers.get(chat),
       });
       if (!picked) continue;
-      state.lastTriggers.set(chat, nowSec);
       const key = this.key(inst.id, chat);
       const existing = this.sessions.get(key);
-      if (existing?.busy) continue;
-      await this.turn(inst, key, chat, batch[0]?.chat_name || chat, isGroup, cfg, batch, picked.decision.reason);
+      const chatName = batch[0]?.chat_name || chat;
+      if (existing?.busy) {
+        // 当前轮还没结束：把触发消息合并到下一轮，不打断、不丢弃
+        const merged = mergePendingMessages(existing.pending?.messages, batch);
+        existing.pending = { messages: merged, trigger: picked.decision.reason, chatName };
+        this.log(`[agent] ${inst.id}/${chat} busy; queued ${batch.length} message(s) for the next turn`);
+        continue;
+      }
+      state.lastTriggers.set(chat, nowSec);
+      await this.turn(inst, key, chat, chatName, isGroup, cfg, batch, picked.decision.reason);
     }
     await this.reapIdle();
   }
@@ -334,17 +359,25 @@ export class AgentManager {
       await this.closeSession(key, session);
       return;
     }
-    session.busy = true;
-    session.collect = [];
-    try {
+    let currentBatch = batch;
+    let currentTrigger = trigger;
+    let currentName = chatName;
+    for (;;) {
+      if (this.sessions.get(key) !== session) break;
+      const nowSec = Math.floor(this.now() / 1000);
+      const state = this.instances.get(inst.id);
+      state?.lastTriggers.set(chat, nowSec);
+      session.busy = true;
+      session.collect = [];
+      try {
       const prompt = session.sessionId
         ? buildTurnPrompt({
-            mode: cfg.mode, isGroup, username: chat, trigger,
+            mode: cfg.mode, isGroup, username: chat, trigger: currentTrigger,
             allowMedia: cfg.allowMedia === true,
             maxSendsPerTurn: cfg.maxSendsPerTurn ?? 1,
-            messages: batch.map((m) => this.toPromptMessage(m)),
+            messages: currentBatch.map((m) => this.toPromptMessage(m)),
           })
-        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride ?? inst.agentPrompt, trigger, batch, cfg);
+        : await this.coldStart(inst, chat, currentName, isGroup, cfg.mode, cfg.promptOverride ?? inst.agentPrompt, currentTrigger, currentBatch, cfg);
       if (!session.sessionId) {
         const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session, cfg)])) as any;
         session.sessionId = String(res?.sessionId ?? '');
@@ -373,12 +406,19 @@ export class AgentManager {
         this.state.setSuggestion(inst.id, chat, session.suggestion);
       }
       session.error = null;
-    } catch (e: any) {
-      session.error = String(e?.message || e);
-      this.log(`[agent] ${inst.id}/${chat} turn failed: ${session.error}`);
-    } finally {
-      session.busy = false;
-      session.collect = null;
+      } catch (e: any) {
+        session.error = String(e?.message || e);
+        this.log(`[agent] ${inst.id}/${chat} turn failed: ${session.error}`);
+      } finally {
+        session.busy = false;
+        session.collect = null;
+      }
+      const pending = session.pending;
+      session.pending = undefined;
+      if (!pending) break;
+      currentBatch = pending.messages;
+      currentTrigger = pending.trigger;
+      currentName = pending.chatName;
     }
   }
 
