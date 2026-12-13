@@ -15,6 +15,7 @@ import { dockerClient, ensureAgentNetwork } from './docker.js';
 import { msgdbQuery, msgdbWatch } from './msgdb.js';
 import { AcpClient, type AcpMcpServer } from './agent-acp.js';
 import type { AgentSessions } from './agent-token.js';
+import type { WatchMessage } from './events.js';
 import { buildColdStart, buildTurnPrompt, type PromptMessage } from './agent-prompt.js';
 import { pickTrigger, type TriggerMessage } from './agent-trigger.js';
 import { AgentStateStore } from './agent-state.js';
@@ -48,6 +49,7 @@ interface InstanceState {
   cursors: Map<string, number>;
   lastTriggers: Map<string, number>;
   polling: boolean;
+  unsubscribe?: () => void;
   lastError: string | null;
   lastPollAt: number | null;
 }
@@ -73,6 +75,12 @@ export class AgentManager {
     private readonly now: () => number = () => Date.now(),
     log?: (line: string) => void,
     private readonly state = new AgentStateStore(),
+    private readonly consume?: (
+      instanceId: string,
+      chats: string[],
+      onMessages: (messages: WatchMessage[]) => void,
+      onError: (code: string, message: string) => void,
+    ) => () => void,
   ) {
     this.log = log ?? ((line) => console.log(line));
   }
@@ -99,40 +107,52 @@ export class AgentManager {
     };
     this.instances.set(inst.id, state);
     if (!chats.length) return;
-    // 有落盘游标就接着读；没有的会话才对齐到最新，避免把历史全部回一遍
-    const missing: string[] = [];
-    for (const chat of chats) {
-      const saved = this.state.cursor(inst.id, chat);
-      if (saved !== null) state.cursors.set(chat, saved);
-      else missing.push(chat);
-    }
-    if (missing.length) {
-      try {
-        const aligned = await msgdbWatch(inst, missing.map((chat) => ({ chat, since: -1 })));
-        if (!aligned.ok || !aligned.chats) {
-          state.lastError = aligned.error || 'watch_failed';
-          this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
-          return;
-        }
-        for (const chat of missing) {
-          const cursor = aligned.chats[chat]?.next_cursor ?? 0;
-          state.cursors.set(chat, cursor);
-          this.state.setCursor(inst.id, chat, cursor);
-        }
-      } catch (e: any) {
-        state.lastError = String(e?.message || e);
+    // 一次性地从落盘游标（没有就对齐到最新）补齐，再交给事件流持续推送
+    try {
+      const startChats = chats.map((chat) => ({
+        chat,
+        since: this.state.cursor(inst.id, chat) ?? -1,
+      }));
+      const first = await msgdbWatch(inst, startChats);
+      if (!first.ok || !first.chats) {
+        state.lastError = first.error || 'watch_failed';
         this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
         return;
       }
+      for (const chat of chats) {
+        const cursor = first.chats[chat]?.next_cursor ?? 0;
+        state.cursors.set(chat, cursor);
+        this.state.setCursor(inst.id, chat, cursor);
+      }
+      if (first.messages?.length) {
+        await this.handleBatch(inst, first.messages, first.chats);
+      }
+    } catch (e: any) {
+      state.lastError = String(e?.message || e);
+      this.log(`[agent] ${inst.id} start aborted: ${state.lastError}`);
+      return;
     }
-    const ms = Math.max(2000, Number(process.env.WOC_AGENT_POLL_MS || 5000));
-    state.timer = setInterval(() => { void this.poll(inst.id); }, ms);
-    state.timer.unref();
+    if (this.consume) {
+      state.unsubscribe = this.consume(
+        inst.id,
+        chats,
+        (messages) => { void this.onMessages(inst.id, messages); },
+        (code, message) => {
+          const current = this.instances.get(inst.id);
+          if (current) current.lastError = `${code}: ${message}`;
+        },
+      );
+    } else {
+      const ms = Math.max(2000, Number(process.env.WOC_AGENT_POLL_MS || 5000));
+      state.timer = setInterval(() => { void this.poll(inst.id); }, ms);
+      state.timer.unref();
+    }
   }
 
   async stop(instanceId: string): Promise<void> {
     const state = this.instances.get(instanceId);
     if (state?.timer) clearInterval(state.timer);
+    state?.unsubscribe?.();
     this.instances.delete(instanceId);
     for (const [key, session] of this.sessions) {
       if (key.startsWith(`${instanceId}\u0000`)) await this.closeSession(key, session);
@@ -221,6 +241,13 @@ export class AgentManager {
     this.state.forget(instanceId);
   }
 
+  private async onMessages(instanceId: string, messages: WatchMessage[]): Promise<void> {
+    const state = this.instances.get(instanceId);
+    if (!state || !messages.length) return;
+    state.lastPollAt = this.now();
+    await this.handleBatch(state.inst, messages);
+  }
+
   private async poll(instanceId: string): Promise<void> {
     const state = this.instances.get(instanceId);
     if (!state || state.polling) return;
@@ -238,33 +265,48 @@ export class AgentManager {
         return;
       }
       state.lastError = null;
-      for (const [chat, cfg] of entries) {
-        const meta = res.chats?.[chat];
-        if (!meta) continue;
-        const batch = (res.messages ?? []).filter((m) => m.chat === chat);
-        state.cursors.set(chat, meta.next_cursor);
-        this.state.setCursor(inst.id, chat, meta.next_cursor);
-        if (!batch.length) continue;
-        const isGroup = chat.includes('@chatroom');
-        const nowSec = Math.floor(this.now() / 1000);
-        const picked = pickTrigger(cfg, isGroup, batch as TriggerMessage[], {
-          nowSec,
-          cooldownSec: cfg.cooldownSec,
-          lastTriggerAt: state.lastTriggers.get(chat),
-        });
-        if (!picked) continue;
-        state.lastTriggers.set(chat, nowSec);
-        const key = this.key(inst.id, chat);
-        const existing = this.sessions.get(key);
-        if (existing?.busy) continue;
-        await this.turn(inst, key, chat, meta?.name || chat, isGroup, cfg, batch, picked.decision.reason);
-      }
+      if (res.messages?.length) await this.handleBatch(inst, res.messages, res.chats);
     } catch (e: any) {
       state.lastError = String(e?.message || e);
     } finally {
       state.polling = false;
       await this.reapIdle();
     }
+  }
+
+  private async handleBatch(
+    inst: Instance,
+    messages: WatchMessage[],
+    nextCursors?: Record<string, { next_cursor: number }>,
+  ): Promise<void> {
+    const state = this.instances.get(inst.id);
+    if (!state) return;
+    for (const [chat, cfg] of this.configured(inst)) {
+      const meta = nextCursors?.[chat];
+      if (meta) {
+        state.cursors.set(chat, meta.next_cursor);
+        this.state.setCursor(inst.id, chat, meta.next_cursor);
+      }
+      const batch = messages.filter((m) => m.chat === chat);
+      if (!batch.length) continue;
+      const last = batch.reduce((max, m) => Math.max(max, m.local_id), state.cursors.get(chat) ?? 0);
+      state.cursors.set(chat, last);
+      this.state.setCursor(inst.id, chat, last);
+      const isGroup = chat.includes('@chatroom');
+      const nowSec = Math.floor(this.now() / 1000);
+      const picked = pickTrigger(cfg, isGroup, batch as TriggerMessage[], {
+        nowSec,
+        cooldownSec: cfg.cooldownSec,
+        lastTriggerAt: state.lastTriggers.get(chat),
+      });
+      if (!picked) continue;
+      state.lastTriggers.set(chat, nowSec);
+      const key = this.key(inst.id, chat);
+      const existing = this.sessions.get(key);
+      if (existing?.busy) continue;
+      await this.turn(inst, key, chat, batch[0]?.chat_name || chat, isGroup, cfg, batch, picked.decision.reason);
+    }
+    await this.reapIdle();
   }
 
   private async turn(

@@ -83,6 +83,18 @@ interface Sub {
   res: NodeJS.WritableStream & { write: (chunk: string) => boolean; once: (ev: string, fn: () => void) => void; end?: () => void };
 }
 
+export interface EventConsumer {
+  /** 只关心这些会话；空数组表示不限制 */
+  instanceId: string;
+  chats: string[];
+  onMessages: (messages: WatchMessage[]) => void;
+  onError?: (code: string, message: string) => void;
+}
+
+interface ConsumerEntry extends EventConsumer {
+  id: number;
+}
+
 interface RingEntry {
   seq: number;
   instanceId: string;
@@ -141,6 +153,7 @@ export class EventHub {
   private readonly heartbeatMs: number;
 
   private readonly subs = new Map<number, Sub>();
+  private readonly consumers = new Map<number, ConsumerEntry>();
   private readonly ring: RingEntry[] = [];
   private readonly cursors = new Map<string, number>(); // `${instanceId}\0${chat}`
   private readonly allChats = new Map<string, string[]>();
@@ -170,6 +183,22 @@ export class EventHub {
 
   get connectionCount(): number {
     return this.subs.size;
+  }
+
+  /** 面板内部消费者（智能体）：不占 SSE 连接，但会让轮询跑起来。 */
+  registerConsumer(input: EventConsumer): () => void {
+    if (!this.deps.enabled) {
+      this.log('[events] consumer ignored (stream disabled)');
+      return () => {};
+    }
+    const entry: ConsumerEntry = { ...input, chats: [...input.chats], id: this.nextId++ };
+    this.consumers.set(entry.id, entry);
+    this.ensureTimers();
+    this.log(`[events] consumer id=${entry.id} instance=${entry.instanceId} chats=${entry.chats.join('|') || '*'}`);
+    return () => {
+      this.consumers.delete(entry.id);
+      if (this.subs.size === 0 && this.consumers.size === 0) this.stopTimers();
+    };
   }
 
   async handle(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -283,6 +312,7 @@ export class EventHub {
   }
 
   close(): void {
+    this.consumers.clear();
     for (const sub of [...this.subs.values()]) this.closeSub(sub, 'shutdown');
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
@@ -431,40 +461,45 @@ export class EventHub {
   }
 
   private async pollOnce(): Promise<void> {
-    if (this.polling || this.subs.size === 0) return;
+    if (this.polling || (this.subs.size === 0 && this.consumers.size === 0)) return;
     this.polling = true;
     try {
-      const byInstance = new Map<string, Sub[]>();
+      const byInstance = new Map<string, { subs: Sub[]; consumers: ConsumerEntry[] }>();
       for (const sub of this.subs.values()) {
-        const list = byInstance.get(sub.instanceId) ?? [];
-        list.push(sub);
-        byInstance.set(sub.instanceId, list);
+        const entry = byInstance.get(sub.instanceId) ?? { subs: [], consumers: [] };
+        entry.subs.push(sub);
+        byInstance.set(sub.instanceId, entry);
       }
-      for (const [instanceId, subs] of byInstance) {
-        await this.pollInstance(instanceId, subs);
+      for (const consumer of this.consumers.values()) {
+        const entry = byInstance.get(consumer.instanceId) ?? { subs: [], consumers: [] };
+        entry.consumers.push(consumer);
+        byInstance.set(consumer.instanceId, entry);
+      }
+      for (const [instanceId, entry] of byInstance) {
+        await this.pollInstance(instanceId, entry.subs, entry.consumers);
       }
     } finally {
       this.polling = false;
     }
   }
 
-  private async pollInstance(instanceId: string, subs: Sub[]): Promise<void> {
+  private async pollInstance(instanceId: string, subs: Sub[], consumers: ConsumerEntry[]): Promise<void> {
     const inst = this.deps.findInstance(instanceId);
     if (!inst) {
-      this.fail(instanceId, subs, 'instance_stopped', '实例不存在或已删除');
+      this.fail(instanceId, subs, consumers, 'instance_stopped', '实例不存在或已删除');
       return;
     }
 
     if (subs.some((s) => s.chats.includes('*'))) {
       if (!this.deps.listChats) {
-        this.fail(instanceId, subs, 'chat_required', '该版本不支持 chat=*，请显式指定会话');
+        this.fail(instanceId, subs, consumers, 'chat_required', '该版本不支持 chat=*，请显式指定会话');
         return;
       }
       if (!this.allChats.has(instanceId)) {
         try {
           this.allChats.set(instanceId, await this.deps.listChats(inst));
         } catch (e: any) {
-          this.fail(instanceId, subs, 'sync_failed', String(e?.message || e));
+          this.fail(instanceId, subs, consumers, 'sync_failed', String(e?.message || e));
           return;
         }
       }
@@ -477,6 +512,9 @@ export class EventHub {
         else wanted.add(chat);
       }
     }
+    for (const consumer of consumers) {
+      for (const chat of consumer.chats) wanted.add(chat);
+    }
     const chats = [...wanted].map((chat) => ({
       chat,
       since: this.cursors.get(`${instanceId}\0${chat}`) ?? -1,
@@ -487,11 +525,11 @@ export class EventHub {
     try {
       res = await this.deps.fetchMessages(inst, chats);
     } catch (e: any) {
-      this.fail(instanceId, subs, 'sync_failed', String(e?.message || e));
+      this.fail(instanceId, subs, consumers, 'sync_failed', String(e?.message || e));
       return;
     }
     if (!res.ok) {
-      this.fail(instanceId, subs, res.error || 'sync_failed', res.message || '');
+      this.fail(instanceId, subs, consumers, res.error || 'sync_failed', res.message || '');
       return;
     }
 
@@ -547,10 +585,23 @@ export class EventHub {
       this.ring.push(entry);
       for (const sub of subs) if (this.matches(sub, entry)) this.enqueue(sub, frame);
     }
+
+    if (consumers.length && res.messages?.length) {
+      for (const consumer of consumers) {
+        const wantedChats = new Set(consumer.chats);
+        const batch = res.messages.filter((m) => wantedChats.has(m.chat));
+        if (!batch.length) continue;
+        try {
+          consumer.onMessages(batch);
+        } catch (e: any) {
+          this.log(`[events] consumer ${consumer.id} error: ${e?.message || e}`);
+        }
+      }
+    }
     this.pruneRing();
   }
 
-  private fail(instanceId: string, subs: Sub[], code: string, message: string): void {
+  private fail(instanceId: string, subs: Sub[], consumers: ConsumerEntry[], code: string, message: string): void {
     const count = (this.failures.get(instanceId) ?? 0) + 1;
     this.failures.set(instanceId, count);
     this.log(`[events] error instance=${instanceId} code=${code} count=${count}`);
@@ -563,6 +614,9 @@ export class EventHub {
       this.enqueue(sub, frame);
       // 先把第 10 条错误发出去，队列排空后再断开，避免客户端只看到 9 条
       if (count >= FAILURE_LIMIT) sub.closing = true;
+    }
+    for (const consumer of consumers) {
+      try { consumer.onError?.(code, message); } catch { /* 消费者自己处理 */ }
     }
   }
 

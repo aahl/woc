@@ -374,3 +374,27 @@ test('slow consumer overflows its queue and the server closes the stream', async
 
   await shutdown(app, hub);
 });;
+
+test('internal consumer receives messages without an SSE connection', async () => {
+  const received: WatchMessage[] = [];
+  const { app, hub } = await build({
+    fetchMessages: async () => ({
+      ok: true,
+      passphrase: true,
+      chats: { [CHAT]: { name: '群', next_cursor: 7, latest: 7 } },
+      messages: [message(7)],
+    }),
+  });
+  const off = hub.registerConsumer({
+    instanceId: 'inst1',
+    chats: [CHAT],
+    onMessages: (messages) => received.push(...messages),
+  });
+  try {
+    await waitFor(() => received.length > 0, 2000, 'internal consumer message');
+    assert.equal(received[0].local_id, 7);
+  } finally {
+    off();
+    await shutdown(app, hub);
+  }
+});

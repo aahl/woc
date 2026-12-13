@@ -139,6 +139,7 @@ import { registerMcp } from './mcp.js';
 import { registerEventStream } from './events.js';
 import { AccountGuard } from './agent-account.js';
 import { AgentManager } from './agent-manager.js';
+import { AgentStateStore } from './agent-state.js';
 import { msgdbStatus, msgdbQuery, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
 import { signMediaId, verifyMediaId } from './media-handle.js';
 import {
@@ -2388,7 +2389,7 @@ const MCP_TOKEN = (process.env.MCP_AUTH_TOKEN ?? '').trim();
 const accountGuard = new AccountGuard();
 let agentManager: AgentManager | null = null;
 let mcpRuntime: ReturnType<typeof registerMcp> | null = null;
-registerEventStream(app, {
+const eventHub = registerEventStream(app, {
   enabled: process.env.MCP_ALLOW_DB_READ === '1' && MCP_TOKEN !== '',
   token: MCP_TOKEN,
   allowedHosts: ALLOWED_HOSTS,
@@ -2450,7 +2451,14 @@ mcpRuntime = registerMcp(app, {
 });
 
 agentManager = mcpRuntime?.agentSessions
-  ? new AgentManager(mcpRuntime.agentSessions, Date.now, (line) => appendPanelLog('INFO', line))
+  ? new AgentManager(
+      mcpRuntime.agentSessions,
+      Date.now,
+      (line) => appendPanelLog('INFO', line),
+      new AgentStateStore(),
+      (instanceId, chats, onMessages, onError) =>
+        eventHub.registerConsumer({ instanceId, chats, onMessages, onError }),
+    )
   : null;
 if (agentManager) await agentManager.cleanupOrphans();
 
