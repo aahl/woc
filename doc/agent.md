@@ -307,9 +307,10 @@ ACP 侧只做两件事：
 三层：
 
 1. **Agent 档案（profile）**：管“用哪个 agent”，**面板级全局定义**。
-   - `id`、`name`、`preinstall`（预装命令列表）、`acpCommand`（任意命令）、`mounts`（宿主目录映射）。
-   - **不配模型**；模型在会话级。
-   - 改一次全局生效；删除前检查引用（哪些实例/会话在用），有引用时拒绝或要求先改引用。
+   - 当前已实现：`id`、`name`、`image`（空 = 内置镜像）、`acpCommand`（空 = 内置命令）、`model`（空 = agent 默认）。
+   - 还没实现：`preinstall`（预装命令列表）、`mounts`（宿主目录映射）。
+   - 会话的 `model` 覆盖档案的 `model`；两者都空则用 agent 默认。
+   - 改一次全局生效（会重建受影响实例的会话）；删除时把引用它的实例回落到默认档案。
 2. **提示词**：实例默认 + 会话覆盖（§7）。
 3. **会话配置**：`username`、`profileId`、`model`（可选）、`mode`（`off` / `observe` / `auto`）、`keywords`、`promptOverride`、`cooldownSec`。
    - 默认全部 `off`；新同步进来的会话也是 `off`。

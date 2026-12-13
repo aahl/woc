@@ -74,6 +74,8 @@ export interface Instance {
   wxid?: string;
   // 智能体总开关；关闭时所有会话都不触发。
   agentEnabled?: boolean;
+  // 使用哪个全局 agent 档案；空 = 默认档案（OpenCode）。
+  defaultProfileId?: string;
   // 实例默认提示词；会话可以用 promptOverride 覆盖。
   agentPrompt?: string;
   // 按 username 的会话配置；不存在的会话默认 off。
@@ -87,10 +89,22 @@ export interface Instance {
 }
 
 // 面板级全局设置（持久化进 accounts.json）。
+export interface AgentProfile {
+  id: string;
+  name: string;
+  /** 空 = 用 WOC_AGENT_IMAGE / 内置镜像 */
+  image: string;
+  /** 空 = 用 WOC_AGENT_ACP_CMD / 内置命令 */
+  acpCommand: string;
+  /** 空 = 用 agent 自己的默认模型 */
+  model: string;
+}
+
 export interface Settings {
   // 实例桌面深色模式：由面板顶栏的主题开关统一控制（管理员）。true=实例内应用走深色。
   // 既作为新建/重启实例的初始明暗（经容器环境 WOC_DARK 下发），也用于对运行中实例实时切换。
   desktopDark?: boolean;
+  agentProfiles?: AgentProfile[];
 }
 
 interface Data {
@@ -286,6 +300,7 @@ export function publicInstance(i: Instance) {
     memHardLimitMB: i.memHardLimitMB,
     wxid: i.wxid ?? null,
     agentEnabled: i.agentEnabled === true,
+    defaultProfileId: i.defaultProfileId ?? null,
   };
 }
 
@@ -343,6 +358,7 @@ export function setInstanceAgentEnabled(id: string, enabled: boolean) {
 export interface InstanceAgentConfig {
   enabled: boolean;
   wxid: string | null;
+  profileId: string | null;
   prompt: string | null;
   chats: Record<string, AgentChatConfig>;
 }
@@ -353,6 +369,7 @@ export function getInstanceAgentConfig(id: string): InstanceAgentConfig {
   return {
     enabled: inst.agentEnabled === true,
     wxid: inst.wxid ?? null,
+    profileId: inst.defaultProfileId ?? null,
     prompt: inst.agentPrompt ?? null,
     chats: { ...(inst.agentChats ?? {}) },
   };
@@ -426,6 +443,78 @@ export function setInstanceAgentChat(
   if (inst.agentChats && Object.keys(inst.agentChats).length === 0) delete inst.agentChats;
   persist();
   return { instance: publicInstance(inst), chat: sparse ? next : null };
+}
+
+export const DEFAULT_AGENT_PROFILE: AgentProfile = {
+  id: 'default',
+  name: '默认（OpenCode）',
+  image: '',
+  acpCommand: '',
+  model: '',
+};
+
+function ensureSettings(): Settings {
+  if (!data.settings) data.settings = {};
+  return data.settings;
+}
+
+export function listAgentProfiles(): AgentProfile[] {
+  return [DEFAULT_AGENT_PROFILE, ...(ensureSettings().agentProfiles ?? [])];
+}
+
+export function getAgentProfile(id?: string | null): AgentProfile {
+  if (!id || id === DEFAULT_AGENT_PROFILE.id) return DEFAULT_AGENT_PROFILE;
+  return listAgentProfiles().find((p) => p.id === id) ?? DEFAULT_AGENT_PROFILE;
+}
+
+export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string }): AgentProfile {
+  const name = (input.name ?? '').trim();
+  if (!name || name.length > 40) throw new Error('档案名称需为 1-40 个字符');
+  const image = (input.image ?? '').trim();
+  const acpCommand = (input.acpCommand ?? '').trim();
+  const model = (input.model ?? '').trim();
+  if (image.length > 200 || /[\u0000-\u001f\u007f]/.test(image)) throw new Error('镜像名不合法');
+  if (acpCommand.length > 500 || /[\u0000-\u001f\u007f]/.test(acpCommand)) throw new Error('启动命令不合法');
+  if (model.length > 128 || /[\u0000-\u001f\u007f]/.test(model)) throw new Error('模型名不合法');
+
+  const settings = ensureSettings();
+  const list = settings.agentProfiles ?? [];
+  let id = (input.id ?? '').trim();
+  if (id === DEFAULT_AGENT_PROFILE.id) throw new Error('默认档案不能修改');
+  if (id && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) throw new Error('档案 id 不合法');
+  if (!id) {
+    do id = `p_${randomUUID().slice(0, 8)}`; while (list.some((p) => p.id === id));
+  }
+  const profile: AgentProfile = { id, name, image, acpCommand, model };
+  const index = list.findIndex((p) => p.id === id);
+  if (index >= 0) list[index] = profile; else list.push(profile);
+  settings.agentProfiles = list;
+  persist();
+  return profile;
+}
+
+export function deleteAgentProfile(id: string): void {
+  if (id === DEFAULT_AGENT_PROFILE.id) throw new Error('默认档案不能删除');
+  const settings = ensureSettings();
+  const list = settings.agentProfiles ?? [];
+  const next = list.filter((p) => p.id !== id);
+  if (next.length === list.length) throw new Error('档案不存在');
+  settings.agentProfiles = next;
+  for (const inst of data.instances) if (inst.defaultProfileId === id) delete inst.defaultProfileId;
+  persist();
+}
+
+export function setInstanceAgentProfile(id: string, profileId: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const value = (profileId ?? '').trim();
+  if (!value) delete inst.defaultProfileId;
+  else {
+    if (!listAgentProfiles().some((p) => p.id === value)) throw new Error('档案不存在');
+    inst.defaultProfileId = value;
+  }
+  persist();
+  return publicInstance(inst);
 }
 
 export function listInstances() {

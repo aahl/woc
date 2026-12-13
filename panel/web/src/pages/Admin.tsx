@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
-import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus, type CaptureState, type AgentChatItem, type AgentRuntimeStatus, type InstanceAgentConfig, type AgentAccountsResult } from '../api';
+import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo, type MsgdbStatus, type CaptureState, type AgentChatItem, type AgentRuntimeStatus, type InstanceAgentConfig, type AgentAccountsResult, type AgentProfile } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
@@ -1280,6 +1280,8 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
   const [accounts, setAccounts] = useState<AgentAccountsResult | null>(null);
   const [chats, setChats] = useState<AgentChatItem[]>([]);
   const [runtime, setRuntime] = useState<AgentRuntimeStatus | null>(null);
+  const [profiles, setProfiles] = useState<AgentProfile[]>([]);
+  const [editProf, setEditProf] = useState<AgentProfile | null>(null);
   const [pick, setPick] = useState('');
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState('');
@@ -1313,6 +1315,11 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
         setRuntime(await api.agentSessions(inst.id));
       } catch {
         setRuntime(null);
+      }
+      try {
+        setProfiles((await api.agentProfiles()).profiles);
+      } catch {
+        setProfiles([]);
       }
       setLoaded(true);
     } catch (e: any) {
@@ -1399,6 +1406,59 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
 
             {cfg.wxid && (
               <>
+                <div className="field-label" style={{ marginTop: 18 }}>运行档案</div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <select
+                    className="input"
+                    style={{ width: 260 }}
+                    value={cfg.profileId ?? 'default'}
+                    disabled={!!busy}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      void run('profile', () => api.agentSetProfile(inst.id, v === 'default' ? null : v));
+                    }}
+                  >
+                    {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                  {(() => { const cur = profiles.find((p) => p.id === (cfg.profileId ?? 'default')); return cur && cur.id !== 'default'
+                    ? <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf({ ...cur })}>编辑档案</button>
+                    : null; })()}
+                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf({ id: '', name: '新档案', image: '', acpCommand: '', model: '' })}>新建档案</button>
+                </div>
+                {(() => {
+                  const cur = profiles.find((p) => p.id === (cfg.profileId ?? 'default'));
+                  if (!cur) return null;
+                  return (
+                    <div className="muted small" style={{ marginTop: 4, lineHeight: 1.7 }}>
+                      镜像：{cur.image || '内置'}；命令：{cur.acpCommand || '内置'}；默认模型：{cur.model || 'agent 默认'}
+                    </div>
+                  );
+                })()}
+                {editProf && (
+                  <div style={{ marginTop: 8, padding: 10, border: '1px solid rgba(0,0,0,.08)', borderRadius: 8 }}>
+                    <div className="muted small" style={{ marginBottom: 6 }}>编辑档案会影响所有使用它的实例。</div>
+                    <div className="field-label">名称</div>
+                    <input className="input" value={editProf.name} onChange={(e) => setEditProf({ ...editProf, name: e.target.value })} />
+                    <div className="field-label" style={{ marginTop: 6 }}>镜像（留空用内置）</div>
+                    <input className="input" value={editProf.image} onChange={(e) => setEditProf({ ...editProf, image: e.target.value })} />
+                    <div className="field-label" style={{ marginTop: 6 }}>启动命令（留空用内置）</div>
+                    <input className="input" value={editProf.acpCommand} onChange={(e) => setEditProf({ ...editProf, acpCommand: e.target.value })} />
+                    <div className="field-label" style={{ marginTop: 6 }}>默认模型（留空用 agent 默认）</div>
+                    <input className="input" value={editProf.model} onChange={(e) => setEditProf({ ...editProf, model: e.target.value })} />
+                    <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+                      <button type="button" className="btn" disabled={!!busy} onClick={() => run('saveprofile', async () => {
+                        await api.agentSaveProfile({ id: editProf.id, name: editProf.name, image: editProf.image, acpCommand: editProf.acpCommand, model: editProf.model });
+                        setEditProf(null);
+                      })}>保存档案</button>
+                      <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf(null)}>取消</button>
+                      <button type="button" className="btn-text" disabled={!!busy} onClick={() => {
+                        if (!window.confirm('删除这个档案？使用它的实例会回到默认档案。')) return;
+                        void run('delprofile', async () => { await api.agentDeleteProfile(editProf.id); setEditProf(null); });
+                      }}>删除档案</button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="field-label" style={{ marginTop: 18 }}>默认提示词（留空用内置规则）</div>
                 <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="例如：你是这个群的客服助手，语气简洁…" />
                 <div style={{ marginTop: 6 }}>

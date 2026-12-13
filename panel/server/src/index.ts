@@ -28,7 +28,11 @@ import {
   setInstanceAgentEnabled,
   setInstanceAgentPrompt,
   setInstanceAgentChat,
+  setInstanceAgentProfile,
   getInstanceAgentConfig,
+  listAgentProfiles,
+  saveAgentProfile,
+  deleteAgentProfile,
   userInstances,
   userCanAccess,
   createInstance,
@@ -830,6 +834,61 @@ app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
     return { instance, probe, guard: accountGuard.status(inst.id) };
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '绑定账号失败' });
+  }
+});
+
+// 全局 agent 档案（仅管理员）：镜像 / 启动命令 / 默认模型。改完重启受影响实例的会话。
+app.get('/api/admin/agent/profiles', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  return { profiles: listAgentProfiles(), defaultId: 'default' };
+});
+
+app.put('/api/admin/agent/profiles', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const body = (req.body as any) ?? {};
+  try {
+    const profile = saveAgentProfile({
+      id: body.id,
+      name: body.name,
+      image: body.image,
+      acpCommand: body.acpCommand,
+      model: body.model,
+    });
+    for (const inst of listInstances()) {
+      if (inst.agentEnabled) await agentManager?.update(inst);
+    }
+    return { profile, profiles: listAgentProfiles() };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存档案失败' });
+  }
+});
+
+app.delete('/api/admin/agent/profiles/:id', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const id = String((req.params as any).id ?? '');
+  try {
+    deleteAgentProfile(id);
+    for (const inst of listInstances()) {
+      if (inst.agentEnabled) await agentManager?.update(inst);
+    }
+    return { ok: true, profiles: listAgentProfiles() };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '删除档案失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/profile', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const profileId = (req.body as any)?.profileId ?? null;
+  try {
+    const instance = setInstanceAgentProfile(inst.id, typeof profileId === 'string' ? profileId : null);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
   }
 });
 

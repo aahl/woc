@@ -10,7 +10,7 @@
 
 import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
-import type { AgentChatConfig, Instance } from './store.js';
+import { getAgentProfile, type AgentChatConfig, type Instance } from './store.js';
 import { dockerClient, ensureAgentNetwork } from './docker.js';
 import { msgdbQuery, msgdbWatch } from './msgdb.js';
 import { AcpClient, type AcpMcpServer } from './agent-acp.js';
@@ -31,6 +31,7 @@ interface ChatSession {
   client: AcpClient;
   container: any;
   sessionId: string | null;
+  defaultModel?: string;
   modelApplied?: string;
   startedAt: number;
   lastUsedAt: number;
@@ -300,7 +301,7 @@ export class AgentManager {
         const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session)])) as any;
         session.sessionId = String(res?.sessionId ?? '');
         if (!session.sessionId) throw new Error('acp_session_missing');
-        const model = cfg.model;
+        const model = cfg.model || session.defaultModel;
         if (model) {
           const option = (res?.configOptions ?? []).find((o: any) => o?.id === 'model');
           if (!option) throw new Error('model_unsupported');
@@ -417,8 +418,9 @@ export class AgentManager {
     let container: any = null;
     try {
       const network = await ensureAgentNetwork();
-      const image = (process.env.WOC_AGENT_IMAGE || 'woc-agent-opencode:dev').trim();
-      const command = (process.env.WOC_AGENT_ACP_CMD || 'opencode acp').trim();
+      const profile = getAgentProfile(inst.defaultProfileId);
+      const image = (profile.image || process.env.WOC_AGENT_IMAGE || 'woc-agent-opencode:dev').trim();
+      const command = (profile.acpCommand || process.env.WOC_AGENT_ACP_CMD || 'opencode acp').trim();
       container = await dockerClient.createContainer({
         Image: image,
         Cmd: ['sh', '-lc', `export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH; ${command}`],
@@ -467,6 +469,7 @@ export class AgentManager {
         chat, isGroup, mode,
         sid: '', client: null as any, container,
         sessionId: null,
+        defaultModel: profile.model || undefined,
         startedAt: this.now(),
         lastUsedAt: this.now(),
         turns: 0,

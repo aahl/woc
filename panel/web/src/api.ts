@@ -79,8 +79,16 @@ export interface AgentChatItem {
 export interface InstanceAgentConfig {
   enabled: boolean;
   wxid: string | null;
+  profileId: string | null;
   prompt: string | null;
   chats: Record<string, AgentChatConfig>;
+}
+export interface AgentProfile {
+  id: string;
+  name: string;
+  image: string;
+  acpCommand: string;
+  model: string;
 }
 export interface AgentAccountItem {
   account: string;
@@ -534,6 +542,19 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   agentSessions: (id: string) => req<AgentRuntimeStatus>(`/api/admin/instances/${id}/agent/sessions`),
+  agentProfiles: () => req<{ profiles: AgentProfile[]; defaultId: string }>('/api/admin/agent/profiles'),
+  agentSaveProfile: (p: Partial<AgentProfile> & { name: string }) =>
+    req<{ profile: AgentProfile; profiles: AgentProfile[] }>('/api/admin/agent/profiles', {
+      method: 'PUT',
+      body: JSON.stringify(p),
+    }),
+  agentDeleteProfile: (id: string) =>
+    req<{ profiles: AgentProfile[] }>(`/api/admin/agent/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  agentSetProfile: (id: string, profileId: string | null) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/profile`, {
+      method: 'PUT',
+      body: JSON.stringify({ profileId }),
+    }),
   agentRestartSession: (id: string, chat: string) =>
     req<{ ok: boolean }>(`/api/admin/instances/${id}/agent/sessions/${encodeURIComponent(chat)}/restart`, { method: 'POST' }),
   agentClearSuggestion: (id: string, chat: string) =>
