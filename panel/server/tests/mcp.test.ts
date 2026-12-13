@@ -2051,6 +2051,7 @@ test('scoped auto token: send bound to chat, jobs private to the session', async
     });
     assert.equal(wrongKind.error, 'tool_forbidden');
 
+    srv.agentSessions.beginTurn(a.scope.sid);
     const sent = await scopedCall(srv.url, a.token, 'woc_queue_send', {
       instance_id: RUNNING_INST.id,
       username: chat,
@@ -2058,6 +2059,14 @@ test('scoped auto token: send bound to chat, jobs private to the session', async
       text: 'hello',
     });
     assert.ok(typeof sent.job_id === 'string' && /^[0-9a-f]{32}$/.test(sent.job_id));
+
+    const second = await scopedCall(srv.url, a.token, 'woc_queue_send', {
+      instance_id: RUNNING_INST.id,
+      username: chat,
+      kind: 'text',
+      text: 'again',
+    });
+    assert.equal(second.error, 'turn_already_sent');
 
     const own = await scopedCall(srv.url, a.token, 'woc_queue_status', {
       instance_id: RUNNING_INST.id,

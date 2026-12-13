@@ -1433,20 +1433,35 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
                           </select>
                         </div>
                         {conf.mode !== 'off' && (
-                          <div className="muted small" style={{ marginTop: 4 }}>
-                            关键词（逗号分隔，群聊用）：{conf.keywords?.join('、') || '无'}
-                            <button
-                              type="button"
-                              className="btn-text"
-                              disabled={!!busy}
-                              onClick={() => {
-                                const v = window.prompt('关键词，逗号分隔（留空清除）', conf.keywords?.join(',') ?? '');
-                                if (v === null) return;
-                                const keywords = v.split(',').map((x) => x.trim()).filter((x) => x.length >= 2);
-                                void run(`kw:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { keywords }));
-                              }}
-                            >编辑</button>
-                          </div>
+                          <>
+                            <div className="muted small" style={{ marginTop: 4 }}>
+                              关键词（逗号分隔，群聊用）：{conf.keywords?.join('、') || '无'}
+                              <button
+                                type="button"
+                                className="btn-text"
+                                disabled={!!busy}
+                                onClick={() => {
+                                  const v = window.prompt('关键词，逗号分隔（留空清除）', conf.keywords?.join(',') ?? '');
+                                  if (v === null) return;
+                                  const keywords = v.split(',').map((x) => x.trim()).filter((x) => x.length >= 2);
+                                  void run(`kw:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { keywords }));
+                                }}
+                              >编辑</button>
+                            </div>
+                            <div className="muted small" style={{ marginTop: 2 }}>
+                              模型：{conf.model || 'agent 默认'}
+                              <button
+                                type="button"
+                                className="btn-text"
+                                disabled={!!busy}
+                                onClick={() => {
+                                  const v = window.prompt('模型名（留空用 agent 默认）', conf.model ?? '');
+                                  if (v === null) return;
+                                  void run(`model:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { model: v.trim() }));
+                                }}
+                              >编辑</button>
+                            </div>
+                          </>
                         )}
                         {sess?.suggestion && (
                           <div className="muted small" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>

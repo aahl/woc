@@ -78,6 +78,10 @@ export class AcpClient {
     return this.request('session/prompt', { sessionId, prompt });
   }
 
+  async setConfigOption(sessionId: string, configId: string, value: string): Promise<unknown> {
+    return this.request('session/set_config_option', { sessionId, configId, value });
+  }
+
   initialized(): void {
     this.notify('notifications/initialized', {});
   }

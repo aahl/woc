@@ -1067,7 +1067,7 @@ function capDbResponse(res: MsgdbResult): MsgdbResult {
   return copy as MsgdbResult;
 }
 
-function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
+function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: AgentSessions) {
   const log = deps.log ?? ((line: string) => console.log(line));
   const ocrUrl = process.env.MCP_CHAT_OCR_URL?.trim();
   let openChatDeps = deps.openChatDeps;
@@ -1645,21 +1645,32 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
             operation = { kind: 'open' };
           }
           const bytes = operation.kind === 'image' ? operation.imageBuf.length : 0;
-          const result = queue.enqueue(id, operation.kind, bytes, digest ? { key: key as string, digest: digest.digest('hex') } : undefined, () => {
-            if (token && operation.kind === 'video') {
-              const got = state.videoStore.consume(token, id);
-              if ('error' in got) return { ok: false, error: got.error };
-              if (got.entry.kind !== 'video') return { ok: false, error: 'unsupported_video_content' };
-              operation.path = got.entry.path;
-              operation.sha256 = got.entry.sha256;
-            }
-            return { ok: true, run: queueExecution(id, username, operation, chat!, toolName) };
-          });
+          const permit = scope ? agentSessions.reserveSend(scope.sid) : null;
+          if (permit && !permit.ok) return jsonTextResult({ ok: false, error: permit.error }, true);
+          let result: ReturnType<typeof queue.enqueue>;
+          try {
+            result = queue.enqueue(id, operation.kind, bytes, digest ? { key: key as string, digest: digest.digest('hex') } : undefined, () => {
+              if (token && operation.kind === 'video') {
+                const got = state.videoStore.consume(token, id);
+                if ('error' in got) return { ok: false, error: got.error };
+                if (got.entry.kind !== 'video') return { ok: false, error: 'unsupported_video_content' };
+                operation.path = got.entry.path;
+                operation.sha256 = got.entry.sha256;
+              }
+              return { ok: true, run: queueExecution(id, username, operation, chat!, toolName) };
+            });
+          } catch (e) {
+            if (scope) agentSessions.releaseSend(scope.sid);
+            throw e;
+          }
+          if (scope && !result.ok) agentSessions.releaseSend(scope.sid);
           if (scope && result.ok) {
             // request_id 去重是实例级的：撞到别的会话已有任务时不能把它认领过来
             if (result.duplicate && !scope.ownsJob(result.job_id)) {
+              agentSessions.releaseSend(scope.sid);
               return jsonTextResult({ ok: false, error: 'request_id_conflict' }, true);
             }
+            agentSessions.commitSend(scope.sid);
             scope.rememberJob(result.job_id);
           }
           return jsonTextResult(scope ? redactScopedJobView(result) : result, !result.ok);
@@ -2699,7 +2710,7 @@ export function registerMcp(
     now,
   };
 
-  const runner = createToolRunner(deps, state);
+  const runner = createToolRunner(deps, state, agentSessions);
   app.addHook('onClose', async () => runner.close());
 
   // Reject any unexpected subpath under /mcp/* explicitly so it never falls back to SPA HTML.

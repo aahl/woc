@@ -45,6 +45,15 @@ interface SessionRecord extends SessionInput {
   jobs: Set<string>;
 }
 
+interface TurnState {
+  open: boolean;
+  accepted: boolean;
+  reserved: boolean;
+  attempts: number;
+}
+
+export type SendReservation = { ok: true } | { ok: false; error: 'turn_closed' | 'turn_already_sent' | 'turn_attempts_exceeded' };
+
 export interface AgentScope {
   sid: string;
   instance: string;
@@ -76,6 +85,7 @@ function safeEqual(a: string, b: string): boolean {
 
 export class AgentSessions {
   private readonly records = new Map<string, SessionRecord>();
+  private readonly turns = new Map<string, TurnState>();
   /** 用 MCP_AUTH_TOKEN 派生独立的 HMAC key，避免和其它用途共用同一把密钥。 */
   private readonly key: Buffer;
 
@@ -100,6 +110,7 @@ export class AgentSessions {
     if (!record || record.state === 'revoked') return false;
     record.gen += 1;
     record.jobs.clear();
+    this.turns.delete(sid);
     return true;
   }
 
@@ -109,6 +120,7 @@ export class AgentSessions {
     record.state = 'revoked';
     record.gen += 1;
     record.jobs.clear();
+    this.turns.delete(sid);
     return true;
   }
 
@@ -118,6 +130,46 @@ export class AgentSessions {
     if (!record || record.state === 'revoked') return false;
     record.mode = mode;
     return this.bump(sid);
+  }
+
+  /** 开始一轮：清理上一轮的发送许可。返回 false 表示会话已不存在/已作废。 */
+  beginTurn(sid: string): boolean {
+    const record = this.records.get(sid);
+    if (!record || record.state !== 'active') return false;
+    this.turns.set(sid, { open: true, accepted: false, reserved: false, attempts: 0 });
+    return true;
+  }
+
+  /** 结束一轮：之后到达的发送一律 turn_closed，不跨轮补发。 */
+  endTurn(sid: string): void {
+    const turn = this.turns.get(sid);
+    if (turn) turn.open = false;
+  }
+
+  /**
+   * 发送前占位。一轮成功受理最多一条；校验失败可以重试，但最多 3 次。
+   * 调用方在 enqueue 成功后 commit，失败则 release。
+   */
+  reserveSend(sid: string): SendReservation {
+    const turn = this.turns.get(sid);
+    if (!turn?.open) return { ok: false, error: 'turn_closed' };
+    if (turn.accepted || turn.reserved) return { ok: false, error: 'turn_already_sent' };
+    if (turn.attempts >= 3) return { ok: false, error: 'turn_attempts_exceeded' };
+    turn.attempts += 1;
+    turn.reserved = true;
+    return { ok: true };
+  }
+
+  commitSend(sid: string): void {
+    const turn = this.turns.get(sid);
+    if (!turn) return;
+    turn.accepted = true;
+    turn.reserved = false;
+  }
+
+  releaseSend(sid: string): void {
+    const turn = this.turns.get(sid);
+    if (turn) turn.reserved = false;
   }
 
   /** 校验 token 并返回当前有效 scope；任何一项不匹配都返回 null。 */

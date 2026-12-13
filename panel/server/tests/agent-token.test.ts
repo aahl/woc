@@ -42,6 +42,31 @@ test('agent token: observe/auto caps, bump, revoke and expiry', () => {
   assert.equal(sessions.verify(expiring.token), null);
 });
 
+test('agent token: one accepted send per turn, with a 3-attempt budget', () => {
+  const sessions = new AgentSessions('secret');
+  const a = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto' });
+  const sid = a.scope.sid;
+
+  // 没有 beginTurn：拒绝
+  assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_closed' });
+
+  sessions.beginTurn(sid);
+  assert.deepEqual(sessions.reserveSend(sid), { ok: true });
+  sessions.commitSend(sid);
+  assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_already_sent' });
+
+  sessions.endTurn(sid);
+  assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_closed' });
+
+  // 校验失败可以重试 3 次，第 4 次拒绝
+  sessions.beginTurn(sid);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(sessions.reserveSend(sid), { ok: true });
+    sessions.releaseSend(sid);
+  }
+  assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_attempts_exceeded' });
+});
+
 test('agent token: job ownership is per session', () => {
   const sessions = new AgentSessions('secret');
   const a = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto' });

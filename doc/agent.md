@@ -160,6 +160,7 @@ token claims = { v:1, sid, gen, exp }
 
 - agent 使用**独立持久游标**，从 `msgdbWatch` 按 `local_id` 升序分页；不使用 SSE 的 ring/`gap`，也不拿 `woc_get_messages` 的截断结果推进游标（它没有精确 `local_id` 参数，截断可能跳过消息）。
 - 每批触发生成 `turnId`（只在内存）；`/mcp` 对 `queue_send` 做一轮最多一次准入：同一个 `turnId` 第二次调用返回 `turn_already_sent`。
+- 实现上不把 `turnId` 放进 token：`AgentSessions` 按 sid 记当前轮，面板在 `prompt` 前 `beginTurn`、结束后 `endTurn`；`queue_send` 先占位，入队成功后提交。第二轮返回 `turn_already_sent`，轮次结束后返回 `turn_closed`；校验失败最多重试 3 次，之后 `turn_attempts_exceeded`。
 - **顺序是：先把这个会话的游标写进 `agent-state.json`，写成功后才把这一批消息交给 agent、启动本轮。**
 - 没有发送台账。面板重启后，内存里的在途发送直接丢失：
   - 游标已经过了 → 这条不会再来一遍，回复丢了就丢了；
@@ -576,7 +577,7 @@ chat.model ? chat.model : agent 自己的默认
 - **P0 前置**：修 `is_self`（§6.1）；实现 `SessionRecord + gen`、scoped token、`turnId`（内存）；账号绑定与切号探测（§5.2）；profile `preinstall` / `mounts`；专用网络和 Host 放行。这些不是“以后再说”，是循环开工的前提。
 - **P1（只观察）**：EventHub 内部订阅、独立游标、会话管理、容器启动器、ACP 客户端、读工具、媒体、`observe` 模式。只开一个会话，建议回复只显示在面板。
   - 当前 MVP 已实现：按实例轮询、按会话惰性起容器、observe/auto 房卡、触发判定、冷启动/增量提示词、游标和建议回复落盘（`agent-state.json`）、启动时按标签清理残留容器。
-  - 未做：turnId 一轮一次准入、EventHub 内部订阅（目前独立轮询）。
+  - 未做：EventHub 内部订阅（目前独立轮询）。
   - 验收：真实群跑 24 小时，建议质量可看、容器不崩、没有越权、没有自激。
 - **P2（能发）**：`queue_send`、`auto` 模式、`turnId` 准入、人在接管静默、智能体卡片。先给一个测试群或非主力号。
   - 验收：连续几天没有重复发送、没有发错会话、一键停止有效。

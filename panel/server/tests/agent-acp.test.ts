@@ -24,6 +24,10 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1', configOptions: [] } });
     return;
   }
+  if (m.method === 'session/set_config_option') {
+    send({ jsonrpc: '2.0', id: m.id, result: { configOptions: [] } });
+    return;
+  }
   if (m.method === 'session/prompt') {
     send({ jsonrpc: '2.0', method: 'session/update',
       params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } } } });
@@ -67,6 +71,8 @@ test('ACP v1: initialize, session/new, prompt, cancel and permission replies', a
       headers: [{ name: 'Authorization', value: 'Bearer test' }],
     }])) as any;
     assert.equal(session.sessionId, 's1');
+    const applied = (await client.setConfigOption('s1', 'model', 'test/model')) as any;
+    assert.deepEqual(applied, { configOptions: [] });
 
     const result = (await client.prompt('s1', [{ type: 'text', text: 'hello' }])) as any;
     assert.equal(result.stopReason, 'end_turn');

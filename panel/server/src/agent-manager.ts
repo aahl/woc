@@ -31,6 +31,7 @@ interface ChatSession {
   client: AcpClient;
   container: any;
   sessionId: string | null;
+  modelApplied?: string;
   startedAt: number;
   lastUsedAt: number;
   turns: number;
@@ -294,13 +295,27 @@ export class AgentManager {
             mode: cfg.mode, isGroup, username: chat, trigger,
             messages: batch.map((m) => this.toPromptMessage(m)),
           })
-        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride, trigger, batch);
+        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride ?? inst.agentPrompt, trigger, batch);
       if (!session.sessionId) {
         const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session)])) as any;
         session.sessionId = String(res?.sessionId ?? '');
         if (!session.sessionId) throw new Error('acp_session_missing');
+        const model = cfg.model;
+        if (model) {
+          const option = (res?.configOptions ?? []).find((o: any) => o?.id === 'model');
+          if (!option) throw new Error('model_unsupported');
+          const values = (option.options ?? []).map((o: any) => String(o?.value ?? ''));
+          if (values.length && !values.includes(model)) throw new Error('model_unavailable');
+          await session.client.setConfigOption(session.sessionId, 'model', model);
+          session.modelApplied = model;
+        }
       }
-      await session.client.prompt(session.sessionId!, [{ type: 'text', text: prompt }]);
+      if (!this.agentSessions.beginTurn(session.sid)) throw new Error('agent_turn_not_started');
+      try {
+        await session.client.prompt(session.sessionId!, [{ type: 'text', text: prompt }]);
+      } finally {
+        this.agentSessions.endTurn(session.sid);
+      }
       session.turns += 1;
       session.lastUsedAt = this.now();
       if (cfg.mode === 'observe') {
