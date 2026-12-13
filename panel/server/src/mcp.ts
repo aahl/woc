@@ -1339,7 +1339,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
         if (human()) return blocked('human_in_control');
 
         // A title digest cannot establish identity or prove nobody changed chats between jobs.
-        const opened = await openChat(inst, username, handlers, human);
+        const opened = await openChat(inst, username, handlers, human, operation.kind !== 'open');
         if (!opened.ok) {
           if (opened.desktop_uncertain) return blocked(opened.error);
           if (opened.error === 'human_in_control') return { reason: 'human_in_control', retryAfterMs: 1000 };

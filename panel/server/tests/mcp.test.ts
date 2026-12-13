@@ -49,7 +49,7 @@ import {
   type McpDeps,
 } from '../src/mcp.js';
 import type { Instance } from '../src/store.js';
-import { matchesOpenChatTitle, type OcrLine, type OpenChatDeps } from '../src/open-chat.js';
+import { matchesOpenChatTitle, openChat, type OcrLine, type OpenChatDeps } from '../src/open-chat.js';
 
 test('mediaOrigin prefers WOC_PUBLIC_URL, else derives from request, rejects junk host', () => {
   const req = (host: string, protocol: string) => ({ hostname: host, protocol }) as any;
@@ -990,6 +990,22 @@ function queueDeps(openChatDeps: OpenChatDeps): Partial<McpDeps> {
     rateLimits: { sendMinIntervalMs: 0, sendMaxPerWindow: 10 } };
 }
 
+test('open chat skips search when the target chat is already open', async () => {
+  const fp = makeTestFingerprint();
+  let searched = 0;
+  const deps: OpenChatDeps = {
+    capture: async () => fp,
+    ocr: async () => [ocrRow('项目组(430)', [10, 5, 110, 21])],
+    lookup: async () => ({ ok: true, name: '项目组', kind: 'group', member_count: 430 }),
+    search: async () => { searched += 1; throw new Error('search must not run'); },
+    click: async () => { throw new Error('click must not run'); },
+    dismiss: async () => {},
+  };
+  const result = await openChat(RUNNING_INST, '123@chatroom', deps, () => false, true);
+  assert.equal(result.ok, true);
+  assert.equal(searched, 0);
+});
+
 test('open chat through MCP returns a digest only for a unique match and verified title', async () => {
   const fp = makeTestFingerprint(); // Opening must leave a nonempty composer alone.
   const row = (text: string, box: OcrLine['box']): OcrLine => ({ text, box, score: .99 });
@@ -1270,9 +1286,16 @@ test('queued send keeps open, cleanup, paste, verification and trigger under one
   let held = false;
   let attempts = 0;
   let viewers = 0;
+  let opened = false;
   const capture = async () => { assert.equal(held, true); return frame; };
   const handlers = testChat(capture);
-  handlers.click = async () => { assert.equal(held, true); calls.push('open'); };
+  const baseOcr = handlers.ocr;
+  // 发送前桌面停在别的会话，逼它走搜索/点击；点开后才允许快速路径匹配。
+  handlers.ocr = async (png, crop) => {
+    if (!opened && !crop && parsePngDimensions(png).width !== 425) return [ocrRow('别的群(1)', [10, 5, 110, 21])];
+    return baseOcr(png, crop);
+  };
+  handlers.click = async () => { assert.equal(held, true); opened = true; calls.push('open'); };
   const srv = await buildMockMcpServer({
     ...queueDeps(handlers), activeVncViewerCount: () => viewers,
     withInputLock: async (_inst, run) => {
@@ -1313,7 +1336,7 @@ test('queued send keeps open, cleanup, paste, verification and trigger under one
     const sent = await waitForJob(srv.url, third.job_id);
     assert.equal(sent.state, 'sent');
     assert.equal(sent.send_verified, true);
-    assert.deepEqual(calls, ['open', 'clear', 'unconfirmed text', 'return', 'open', 'clear', 'remaining text', 'return']);
+    assert.deepEqual(calls, ['open', 'clear', 'unconfirmed text', 'return', 'clear', 'remaining text', 'return']);
     assert.equal((await call('woc_queue_status', { job_id: first.job_id })).state, 'blocked');
     assert.ok(!srv.logs.join('\n').includes('unconfirmed text'));
   } finally {
@@ -1329,9 +1352,15 @@ test('queued image validates MIME, stages once and stops if a human arrives befo
   let viewers = 0;
   let pasted = 0;
   let returns = 0;
+  let opened = false;
   const calls: string[] = [];
   const handlers = testChat(async () => frame);
-  handlers.click = async () => { calls.push('open'); };
+  const baseOcr = handlers.ocr;
+  handlers.ocr = async (png, crop) => {
+    if (!opened && !crop && parsePngDimensions(png).width !== 425) return [ocrRow('别的群(1)', [10, 5, 110, 21])];
+    return baseOcr(png, crop);
+  };
+  handlers.click = async () => { opened = true; calls.push('open'); };
   const srv = await buildMockMcpServer({
     ...queueDeps(handlers), activeVncViewerCount: () => viewers,
     clearInputInInstance: async () => { calls.push('clear'); frame = clean; },

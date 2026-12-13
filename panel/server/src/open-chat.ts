@@ -83,7 +83,7 @@ export interface OpenChatDeps {
 export type OpenChatResult = { ok: true; fingerprint: SessionFingerprint } |
   { ok: false; error: string; click_attempted: boolean; desktop_uncertain: boolean };
 
-export async function openChat(inst: Instance, username: string, deps: OpenChatDeps, human: () => boolean): Promise<OpenChatResult> {
+export async function openChat(inst: Instance, username: string, deps: OpenChatDeps, human: () => boolean, allowAlreadyOpen = false): Promise<OpenChatResult> {
   let popup: ChatSearchPopup | null = null;
   let clicked = false;
   let desktopUncertain = false;
@@ -95,6 +95,31 @@ export async function openChat(inst: Instance, username: string, deps: OpenChatD
       const { name, kind, member_count } = target;
       if (typeof name !== 'string' || !normalize(name) || (kind !== 'group' && kind !== 'contact')) return failure('chat_lookup_failed');
       if (human()) return failure('human_in_control');
+
+      // 快速路径：当前桌面已经停在这个会话，就不再打开搜索、不点击。
+      // 仅发送任务允许；显式的「打开会话」仍走完整校验。
+      if (allowAlreadyOpen) {
+        try {
+          const fp = await deps.capture(inst);
+          if (fp.headerInkPixels >= MIN_HEADER_INK_PIXELS) {
+            const header = encodeGrayPng(fp.headerGray, fp.headerRegion.width, fp.headerRegion.height);
+            const title = await deps.ocr(header);
+            // 快速路径要更严格：群聊必须带成员数，避免把同名但不同的群当成已打开
+            const seen = normalize(title[0]?.text ?? '');
+            const wanted = normalize(name);
+            const exact = kind === 'group' && Number.isSafeInteger(member_count) && Number(member_count) > 0
+              ? seen === `${wanted}(${member_count})` || seen === `${wanted}（${member_count}）`
+              : seen === wanted;
+            if (title.length === 1 && title[0].score >= .8 && exact && !human()) {
+              return { ok: true, fingerprint: fp };
+            }
+          }
+        } catch {
+          /* 读当前标题失败就走原来的搜索路径 */
+        }
+      }
+      if (human()) return failure('human_in_control');
+
       desktopUncertain = true;
       popup = await (deps.search ?? searchChatInInstance)(inst, name, human);
       if (!popup) return failure('search_popup_unverified');
