@@ -68,6 +68,8 @@ export interface AgentChatConfig {
   promptOverride?: string;
   model?: string;
   cooldownSec?: number;
+  allowMedia?: boolean;
+  maxSendsPerTurn?: number;
 }
 export interface AgentChatItem {
   chat: string;

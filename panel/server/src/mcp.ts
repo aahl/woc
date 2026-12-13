@@ -759,7 +759,7 @@ export const MCP_WRITE_TOOLS: Tool[] = [
   {
     name: 'woc_prepare_file',
     description:
-      'Stage a file from a guarded http/https URL or an allowed instance path. Videos get size, path and ffprobe checks. Returns a single-use file_token (10 min) for woc_queue_send with kind=video. Does not touch the GUI.',
+      'Stage a file for sending. Agent sessions must pass a public http/https URL (url) and the panel downloads it into the instance; admin clients may also pass an allowed instance path. Videos get size, path and ffprobe checks. Returns a single-use file_token (10 min) for woc_queue_send with kind=video. Does not touch the GUI.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1608,8 +1608,8 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
             if (username !== scope.chat) {
               return jsonTextResult({ ok: false, error: 'scope_violation', detail: 'username does not match token' }, true);
             }
-            if (toolName === 'woc_queue_send' && kind !== 'text') {
-              return jsonTextResult({ ok: false, error: 'tool_forbidden', detail: 'scoped agent can only send text' }, true);
+            if (toolName === 'woc_queue_send' && kind !== 'text' && !scope.allowMedia) {
+              return jsonTextResult({ ok: false, error: 'tool_forbidden', detail: 'media sending is disabled for this chat' }, true);
             }
           }
           const payloadKeys = kind === 'open' ? [] : kind === 'text' ? ['kind', 'text'] :
@@ -2516,6 +2516,9 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
           }
           if (args.display_name !== undefined && typeof args.display_name !== 'string') {
             throw new Error('invalid_argument: display_name must be a string');
+          }
+          if (scope && hasPath) {
+            return jsonTextResult({ ok: false, error: 'tool_forbidden', detail: 'agent sessions must pass a public url, not an instance path' }, true);
           }
 
           const inst = deps.findInstance(id);

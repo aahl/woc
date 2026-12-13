@@ -1541,6 +1541,29 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
                                 }}
                               >编辑</button>
                             </div>
+                            <div className="muted small" style={{ marginTop: 2, display: 'flex', gap: 10, alignItems: 'center' }}>
+                              <span>每轮发送：</span>
+                              <select
+                                className="input"
+                                style={{ width: 90 }}
+                                value={String(conf.maxSendsPerTurn ?? 1)}
+                                disabled={!!busy}
+                                onChange={(e) => run(`sends:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { maxSendsPerTurn: Number(e.target.value) }))}
+                              >
+                                <option value="1">1 条</option>
+                                <option value="3">3 条</option>
+                                <option value="0">不限</option>
+                              </select>
+                              <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={conf.allowMedia === true}
+                                  disabled={!!busy}
+                                  onChange={(e) => run(`media:${ch.chat}`, () => api.agentSetChat(inst.id, ch.chat, { allowMedia: e.target.checked }))}
+                                />
+                                允许图片/视频
+                              </label>
+                            </div>
                           </>
                         )}
                         {sess?.suggestion && (

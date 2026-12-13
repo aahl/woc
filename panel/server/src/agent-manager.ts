@@ -340,11 +340,13 @@ export class AgentManager {
       const prompt = session.sessionId
         ? buildTurnPrompt({
             mode: cfg.mode, isGroup, username: chat, trigger,
+            allowMedia: cfg.allowMedia === true,
+            maxSendsPerTurn: cfg.maxSendsPerTurn ?? 1,
             messages: batch.map((m) => this.toPromptMessage(m)),
           })
-        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride ?? inst.agentPrompt, trigger, batch);
+        : await this.coldStart(inst, chat, chatName, isGroup, cfg.mode, cfg.promptOverride ?? inst.agentPrompt, trigger, batch, cfg);
       if (!session.sessionId) {
-        const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session)])) as any;
+        const res = (await session.client.newSession('/home/agent', [this.mcpServer(inst, session, cfg)])) as any;
         session.sessionId = String(res?.sessionId ?? '');
         if (!session.sessionId) throw new Error('acp_session_missing');
         const model = cfg.model || session.defaultModel;
@@ -357,7 +359,7 @@ export class AgentManager {
           session.modelApplied = model;
         }
       }
-      if (!this.agentSessions.beginTurn(session.sid)) throw new Error('agent_turn_not_started');
+      if (!this.agentSessions.beginTurn(session.sid, cfg.maxSendsPerTurn ?? 1)) throw new Error('agent_turn_not_started');
       try {
         await session.client.prompt(session.sessionId!, [{ type: 'text', text: prompt }]);
       } finally {
@@ -401,6 +403,7 @@ export class AgentManager {
     promptOverride: string | undefined,
     trigger: string,
     batch: Array<{ local_id: number; ts: number; sender: string; sender_name: string; type: string; preview: string; is_self: boolean | null }>,
+    cfg?: AgentChatConfig,
   ): Promise<string> {
     let history: PromptMessage[] = [];
     try {
@@ -433,15 +436,18 @@ export class AgentManager {
       messages: history,
       promptOverride,
       trigger,
+      allowMedia: cfg?.allowMedia === true,
+      maxSendsPerTurn: cfg?.maxSendsPerTurn ?? 1,
     });
   }
 
-  private mcpServer(inst: Instance, session: ChatSession): AcpMcpServer {
+  private mcpServer(inst: Instance, session: ChatSession, cfg?: AgentChatConfig): AcpMcpServer {
     const created = this.agentSessions.create({
       instance: inst.id,
       wxid: inst.wxid ?? '',
       chat: session.chat,
       mode: session.mode,
+      allowMedia: cfg?.allowMedia === true,
     });
     session.sid = created.scope.sid;
     const token = created.token;

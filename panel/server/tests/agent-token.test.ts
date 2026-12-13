@@ -15,9 +15,10 @@ test('agent token: observe/auto caps, bump, revoke and expiry', () => {
   assert.deepEqual([...scope.tools].sort(), [...OBSERVE_TOOLS].sort());
   assert.equal(scope.tools.has('woc_queue_send'), false);
 
-  const auto = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto' });
+  const auto = sessions.create({ instance: 'inst1', wxid: 'wxid_a', chat: 'a@chatroom', mode: 'auto', allowMedia: true });
   const autoScope = sessions.verify(auto.token);
   assert.deepEqual([...autoScope!.tools].sort(), [...AUTO_TOOLS].sort());
+  assert.equal(autoScope!.allowMedia, true);
 
   // bump：旧 token 立即失效，新 token 的 gen 变了
   assert.equal(sessions.bump(observe.scope.sid), true);
@@ -65,6 +66,20 @@ test('agent token: one accepted send per turn, with a 3-attempt budget', () => {
     sessions.releaseSend(sid);
   }
   assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_attempts_exceeded' });
+
+  // 多发送/不限发送
+  sessions.beginTurn(sid, 3);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(sessions.reserveSend(sid), { ok: true });
+    sessions.commitSend(sid);
+  }
+  assert.deepEqual(sessions.reserveSend(sid), { ok: false, error: 'turn_send_limit' });
+
+  sessions.beginTurn(sid, 0);
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(sessions.reserveSend(sid), { ok: true });
+    sessions.commitSend(sid);
+  }
 });
 
 test('agent token: job ownership is per session', () => {

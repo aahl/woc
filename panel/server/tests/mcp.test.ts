@@ -2033,6 +2033,13 @@ test('scoped auto token: send bound to chat, jobs private to the session', async
     const names = list.body.result.tools.map((t: any) => t.name);
     assert.ok(names.includes('woc_queue_send'));
     assert.ok(names.includes('woc_queue_status'));
+    assert.ok(names.includes('woc_prepare_file'));
+
+    const preparePath = await scopedCall(srv.url, a.token, 'woc_prepare_file', {
+      instance_id: RUNNING_INST.id,
+      path: '/config/Desktop/a.mp4',
+    });
+    assert.equal(preparePath.error, 'tool_forbidden');
 
     const wrongUser = await scopedCall(srv.url, a.token, 'woc_queue_send', {
       instance_id: RUNNING_INST.id,

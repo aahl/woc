@@ -49,6 +49,10 @@ export interface AgentChatConfig {
   promptOverride?: string;
   model?: string;
   cooldownSec?: number;
+  /** 允许发送图片/视频；默认 false（只发文字） */
+  allowMedia?: boolean;
+  /** 每轮最多真正发几条；1 = 默认，0 = 不限 */
+  maxSendsPerTurn?: number;
 }
 
 export interface Instance {
@@ -444,6 +448,15 @@ export function setInstanceAgentChat(
   if (cooldown !== undefined) {
     if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 3600) throw new Error('冷却需为 0-3600 秒');
     if (cooldown) next.cooldownSec = cooldown;
+  }
+
+  const allowMedia = patch.allowMedia ?? prev?.allowMedia;
+  if (allowMedia === true) next.allowMedia = true;
+
+  const maxSends = patch.maxSendsPerTurn ?? prev?.maxSendsPerTurn;
+  if (maxSends !== undefined) {
+    if (!Number.isInteger(maxSends) || maxSends < 0 || maxSends > 10) throw new Error('每轮发送数需为 0-10（0 = 不限）');
+    if (maxSends !== 1) next.maxSendsPerTurn = maxSends;
   }
 
   const sparse = Object.keys(next).some((key) => key !== 'mode') || next.mode !== 'off';

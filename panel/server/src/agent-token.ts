@@ -20,6 +20,7 @@ export const OBSERVE_TOOLS = [
 
 export const AUTO_TOOLS = [
   ...OBSERVE_TOOLS,
+  'woc_prepare_file',
   'woc_queue_send',
   'woc_queue_status',
   'woc_queue_cancel',
@@ -33,6 +34,8 @@ export interface SessionInput {
   /** 本会话的 username：群是 `xxx@chatroom`，私聊是联系人 username */
   chat: string;
   mode: AgentMode;
+  /** 是否允许发送图片/视频 */
+  allowMedia?: boolean;
   /** 默认 8 小时；由调用方按会话寿命决定 */
   ttlMs?: number;
 }
@@ -47,12 +50,13 @@ interface SessionRecord extends SessionInput {
 
 interface TurnState {
   open: boolean;
-  accepted: boolean;
+  accepted: number;
+  maxSends: number;
   reserved: boolean;
   attempts: number;
 }
 
-export type SendReservation = { ok: true } | { ok: false; error: 'turn_closed' | 'turn_already_sent' | 'turn_attempts_exceeded' };
+export type SendReservation = { ok: true } | { ok: false; error: 'turn_closed' | 'turn_already_sent' | 'turn_send_limit' | 'turn_attempts_exceeded' };
 
 export interface AgentScope {
   sid: string;
@@ -60,6 +64,8 @@ export interface AgentScope {
   wxid: string;
   chat: string;
   mode: AgentMode;
+  /** 是否允许发送图片/视频 */
+  allowMedia: boolean;
   /** 该 token 允许出现的工具名 */
   tools: ReadonlySet<string>;
   ownsJob(jobId: string): boolean;
@@ -133,10 +139,11 @@ export class AgentSessions {
   }
 
   /** 开始一轮：清理上一轮的发送许可。返回 false 表示会话已不存在/已作废。 */
-  beginTurn(sid: string): boolean {
+  beginTurn(sid: string, maxSends = 1): boolean {
     const record = this.records.get(sid);
     if (!record || record.state !== 'active') return false;
-    this.turns.set(sid, { open: true, accepted: false, reserved: false, attempts: 0 });
+    const limit = Number.isInteger(maxSends) && maxSends >= 0 ? maxSends : 1;
+    this.turns.set(sid, { open: true, accepted: 0, maxSends: limit, reserved: false, attempts: 0 });
     return true;
   }
 
@@ -153,9 +160,11 @@ export class AgentSessions {
   reserveSend(sid: string): SendReservation {
     const turn = this.turns.get(sid);
     if (!turn?.open) return { ok: false, error: 'turn_closed' };
-    if (turn.accepted || turn.reserved) return { ok: false, error: 'turn_already_sent' };
+    if (turn.reserved) return { ok: false, error: 'turn_already_sent' };
+    if (turn.maxSends !== 0 && turn.accepted >= turn.maxSends) {
+      return { ok: false, error: turn.maxSends === 1 ? 'turn_already_sent' : 'turn_send_limit' };
+    }
     if (turn.attempts >= 3) return { ok: false, error: 'turn_attempts_exceeded' };
-    turn.attempts += 1;
     turn.reserved = true;
     return { ok: true };
   }
@@ -163,13 +172,15 @@ export class AgentSessions {
   commitSend(sid: string): void {
     const turn = this.turns.get(sid);
     if (!turn) return;
-    turn.accepted = true;
+    turn.accepted += 1;
     turn.reserved = false;
   }
 
   releaseSend(sid: string): void {
     const turn = this.turns.get(sid);
-    if (turn) turn.reserved = false;
+    if (!turn) return;
+    turn.reserved = false;
+    turn.attempts += 1;
   }
 
   /** 校验 token 并返回当前有效 scope；任何一项不匹配都返回 null。 */
@@ -225,6 +236,7 @@ export class AgentSessions {
       wxid: record.wxid,
       chat: record.chat,
       mode: record.mode,
+      allowMedia: record.allowMedia === true,
       tools,
       ownsJob: (jobId) => record.jobs.has(jobId),
       rememberJob: (jobId) => { record.jobs.add(jobId); },
