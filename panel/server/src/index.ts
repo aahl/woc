@@ -1384,7 +1384,7 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
 // 「查看者」（每次整页加载生成的 VIEWER_ID，随 ws 地址和输入请求带上）把被接管的页面挡在外面——否则它的 noVNC
 // 2 秒后自动重连，又把新页面踢掉，两边无限互踢。被接管的页面经控制权轮询得知后盖上「在这里继续使用」，点了才整页
 // 重载、换个新查看者抢回来，绝不自动抢。面板这层对旧实例镜像（Xvnc 还是 -AlwaysShared）同样生效：接管时直接断开旧连接。
-type Viewer = { id: string; userId: string; username: string; sockets: Set<Socket> };
+type Viewer = { id: string; userId: string; username: string; observer: boolean; sockets: Set<Socket> };
 type Superseded = { by: string; at: number };
 const currentViewers = new Map<string, Viewer>(); // 实例 id → 当前显示桌面的页面
 const supersededViewers = new Map<string, Map<string, Superseded>>(); // 实例 id → 被接管的页面 → 被谁、何时接管
@@ -1414,9 +1414,20 @@ function deviceLabel(ua: string | undefined): string {
 }
 
 // 新的桌面连接（已过鉴权）：换了页面就把之前那个页面记为「被接管」并断开它的连接；同一页面断线重连照常放行。
-function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket): void {
+function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket, observer: boolean): boolean {
   let cur = currentViewers.get(instId);
-  if (!cur || cur.id !== viewer) {
+  if (observer) {
+    // 观察者只读：不抢控制权，也不接管别人的页面。已有页面（不管是观察还是操作）就拒绝。
+    if (cur && cur.id !== viewer) return false;
+    if (!cur) {
+      cur = { id: viewer, userId: u.id, username: u.username, observer: true, sockets: new Set() };
+      currentViewers.set(instId, cur);
+      controlHolders.delete(instId);
+      appendInstanceLog(instId, `[vnc] ${u.username}（${device}）以观察模式打开桌面（只读，不阻塞工具）`);
+    } else {
+      cur.observer = true;
+    }
+  } else if (!cur || cur.id !== viewer) {
     if (cur) {
       let m = supersededViewers.get(instId);
       if (!m) supersededViewers.set(instId, (m = new Map()));
@@ -1425,14 +1436,21 @@ function attachViewer(instId: string, viewer: string, u: User, device: string, s
       for (const s of cur.sockets) s.destroy();
       appendInstanceLog(instId, `[vnc] ${u.username}（${device}）打开了桌面，接管了 ${cur.username} 的页面（同一实例同一时间只在一处显示）`);
     }
-    cur = { id: viewer, userId: u.id, username: u.username, sockets: new Set() };
+    cur = { id: viewer, userId: u.id, username: u.username, observer: false, sockets: new Set() };
     currentViewers.set(instId, cur);
     // 操作权跟着显示走：否则新页面要等旧页面的心跳过期（CONTROL_TTL）才能操作
+    controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
+  } else {
+    cur.observer = false;
     controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
   }
   const c = cur;
   c.sockets.add(socket);
-  socket.once('close', () => c.sockets.delete(socket));
+  socket.once('close', () => {
+    c.sockets.delete(socket);
+    if (c.observer && c.sockets.size === 0 && currentViewers.get(instId) === c) currentViewers.delete(instId);
+  });
+  return true;
 }
 
 // 输入类接口（/type、/key、/paste-text、/paste-image）同样受控制权约束：此前只在前端盖只读遮罩，只读的一方
@@ -2124,8 +2142,9 @@ const proxy = httpProxy.createProxyServer({ changeOrigin: true, ws: true });
 // 控制权心跳只代表最近有键鼠操作，不能代表桌面是否仍在观看。Chrome 标签页进入后台后
 // 不再产生键鼠事件，但 VNC WebSocket 通常仍保持连接；soft watchdog 应把它视为活跃会话。
 const activeVncSockets = new Map<string, Set<Socket>>();
+const observerVncSockets = new Map<string, Set<Socket>>();
 
-function trackActiveVncSocket(instId: string, socket: Socket) {
+function trackActiveVncSocket(instId: string, socket: Socket, observer = false) {
   let sockets = activeVncSockets.get(instId);
   if (!sockets) {
     sockets = new Set<Socket>();
@@ -2133,16 +2152,33 @@ function trackActiveVncSocket(instId: string, socket: Socket) {
   }
   if (sockets.has(socket)) return;
   sockets.add(socket);
+  if (observer) {
+    let obs = observerVncSockets.get(instId);
+    if (!obs) {
+      obs = new Set<Socket>();
+      observerVncSockets.set(instId, obs);
+    }
+    obs.add(socket);
+  }
   socket.once('close', () => {
     const current = activeVncSockets.get(instId);
-    if (!current) return;
-    current.delete(socket);
-    if (current.size === 0) activeVncSockets.delete(instId);
+    if (current) {
+      current.delete(socket);
+      if (current.size === 0) activeVncSockets.delete(instId);
+    }
+    const obs = observerVncSockets.get(instId);
+    if (obs) {
+      obs.delete(socket);
+      if (obs.size === 0) observerVncSockets.delete(instId);
+    }
   });
 }
 
+// 工具只看「操作者」：纯观察的 VNC 连接不阻塞点击/发送。
 function activeVncViewerCount(instId: string): number {
-  return activeVncSockets.get(instId)?.size ?? 0;
+  const total = activeVncSockets.get(instId)?.size ?? 0;
+  const observers = observerVncSockets.get(instId)?.size ?? 0;
+  return Math.max(0, total - observers);
 }
 
 // ---------- 实例「卡死」识别 + 自愈（稳定性设计：已知单点） ----------
@@ -2263,7 +2299,7 @@ proxy.on('proxyReqWs', (proxyReq, req, socket) => {
     // 只盯 VNC 连接本身（/websockify）；音频桥等其它 ws 不计
     const isVnc = (req.url || '').startsWith('/websockify');
     proxyReq.on('upgrade', (_res: IncomingMessage, proxySocket: Socket) => {
-      trackActiveVncSocket(instId, req.socket as Socket);
+      trackActiveVncSocket(instId, req.socket as Socket, (req as any)._wocObserve === true);
       appendInstanceLog(instId, '[vnc] 上游已接受(101) · 桌面连接建立');
       // 客户端这侧一断，上游这侧跟着断。http-proxy 只在客户端「正常结束 / 出错」时才关上游，客户端套接字被
       // destroy（keepalive 判死、单连接接管时面板主动断开）时上游原样留着——实例里的 Xvnc 照旧当它在线：
@@ -2588,9 +2624,12 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   if (isVnc) {
     const q = new URL(parsed.rest, 'http://x');
     const v = q.searchParams.get('woc_viewer');
+    const observe = q.searchParams.get('woc_observe') === '1';
     q.searchParams.delete('woc_viewer');
+    q.searchParams.delete('woc_observe');
     parsed.rest = q.pathname + q.search;
     viewer = v && VIEWER_ID_RE.test(v) ? v : null;
+    (req as any)._wocObserve = observe;
     if (supersededBy(inst.id, viewer)) {
       if (!wsRejectThrottled(inst.id, 'superseded')) {
         appendInstanceLog(inst.id, '[vnc] 已被别处接管的页面在自动重连，已拒绝（该页面会提示「在这里继续使用」）');
@@ -2607,7 +2646,13 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   const ip = (req.socket && req.socket.remoteAddress) || '?';
   const uname = (u as any).username || '?';
   // 没带标识的（面板升级前打开、还没刷新的旧页面）每条连接当一个新页面：能接管，但挡不住它重连
-  if (isVnc) attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
+  if (isVnc) {
+    const observer = (req as any)._wocObserve === true;
+    if (!attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket, observer)) {
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+  }
   appendInstanceLog(inst.id, `[vnc] 连接尝试 user=${uname} ip=${ip}`);
   // 客户端侧 TCP keepalive（与上游侧成对，见 proxy.on('open')）：及时回收断网客户端留下的半开死连接
   try {

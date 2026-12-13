@@ -653,6 +653,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
                     onIcon={() => setIconInst(inst)}
                     onMsgdb={() => setMsgdbInst(inst)}
                     onAgent={() => setAgentInst(inst)}
+                    onObserve={() => nav(`/i/${inst.id}?observe=1`)}
                   />
                 ))}
               </ul>
@@ -1863,6 +1864,7 @@ function InstanceAdminCard({
   onIcon,
   onMsgdb,
   onAgent,
+  onObserve,
 }: {
   inst: InstanceWithStatus;
   no: number;
@@ -1883,6 +1885,7 @@ function InstanceAdminCard({
   onIcon: () => void;
   onMsgdb: () => void;
   onAgent: () => void;
+  onObserve: () => void;
 }) {
   const wx = inst.wechat;
   const busy = BUSY_PHASES.includes(wx.phase);
@@ -1935,6 +1938,7 @@ function InstanceAdminCard({
     { label: '内存安全阈值', title: '内存阈值自愈', onClick: onSecurity },
     { label: '数据卷', title: '备份/恢复、上传 PC 微信数据、文件管理', onClick: onVolume },
     { label: '聊天记录读取', title: '只读：口令 / 状态 / 同步 / 清除', onClick: onMsgdb },
+    { label: '观察模式', title: '只读查看桌面，不占用控制权，不影响智能体', onClick: onObserve },
     { label: '智能体', title: '绑定账号、启用会话、看建议回复', onClick: onAgent },
     { sep: true },
     { label: '删除实例', danger: true, onClick: onDelete },
