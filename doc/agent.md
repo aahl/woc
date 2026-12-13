@@ -348,9 +348,10 @@ chat.model ? chat.model : agent 自己的默认
 }
 ```
 
-- `hostPath` 必须是绝对路径；拒绝 `..`；路径是**宿主机**的，不是面板容器里的。
-- 默认只读；需要 agent 刷新 token 时才允许 RW，UI 标黄提示。
-- 拒绝列表：`/`、`/proc`、`/sys`、`/dev`、`/boot`、`/run`、任何以 `docker.sock` 结尾的路径、`/var/lib/docker`、面板数据目录、实例卷目录。
+- 已实现：profile 的 `mounts` 数组，最多 10 条；UI 每行 `宿主:容器[:rw]`。
+- `hostPath` / `containerPath` 必须是绝对路径，拒绝 `..` 和冒号（Docker bind 语法分隔符）；路径是**宿主机**的，不是面板容器里的。
+- 默认只读；需要 agent 刷新 token 时才允许 RW。
+- 拒绝列表：`/`、`/proc`、`/sys`、`/dev`、`/boot`、`/run`、任何以 `docker.sock` 结尾的路径、`/var/lib/docker`；容器路径不能是 `/`、`/home/agent`、`/tmp`。
 - 仅 `admin` 可配；面板只把路径传给 Docker，不读取内容。
 
 ## 9. 容器与部署

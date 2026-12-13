@@ -89,6 +89,12 @@ export interface Instance {
 }
 
 // 面板级全局设置（持久化进 accounts.json）。
+export interface AgentMount {
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}
+
 export interface AgentProfile {
   id: string;
   name: string;
@@ -98,6 +104,8 @@ export interface AgentProfile {
   acpCommand: string;
   /** 空 = 用 agent 自己的默认模型 */
   model: string;
+  /** 宿主目录映射（默认只读）；只允许 admin 配 */
+  mounts: AgentMount[];
 }
 
 export interface Settings {
@@ -451,6 +459,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   image: '',
   acpCommand: '',
   model: '',
+  mounts: [],
 };
 
 function ensureSettings(): Settings {
@@ -467,7 +476,31 @@ export function getAgentProfile(id?: string | null): AgentProfile {
   return listAgentProfiles().find((p) => p.id === id) ?? DEFAULT_AGENT_PROFILE;
 }
 
-export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string }): AgentProfile {
+export function normalizeMounts(raw: unknown): AgentMount[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 10) throw new Error('目录映射最多 10 条');
+  const seen = new Set<string>();
+  const out: AgentMount[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') throw new Error('目录映射格式不合法');
+    const hostPath = String((item as any).hostPath ?? '').trim();
+    const containerPath = String((item as any).containerPath ?? '').trim();
+    const readOnly = (item as any).readOnly !== false;
+    if (!hostPath.startsWith('/') || hostPath.includes(':') || hostPath.split('/').includes('..')) throw new Error('宿主路径必须是绝对路径且不能包含冒号');
+    if (!containerPath.startsWith('/') || containerPath.includes(':') || containerPath.split('/').includes('..')) throw new Error('容器路径必须是绝对路径且不能包含冒号');
+    if (containerPath === '/' || containerPath === '/home/agent' || containerPath === '/tmp') throw new Error('容器路径不能覆盖根目录、家目录或 /tmp');
+    if (['/', '/proc', '/sys', '/dev', '/boot', '/run', '/var/lib/docker'].some((p) => hostPath === p || hostPath.startsWith(`${p}/`))) {
+      throw new Error('宿主路径在禁止列表里');
+    }
+    if (hostPath.endsWith('docker.sock')) throw new Error('不能挂载 docker.sock');
+    if (seen.has(containerPath)) throw new Error('容器路径重复');
+    seen.add(containerPath);
+    out.push({ hostPath, containerPath, readOnly });
+  }
+  return out;
+}
+
+export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string; mounts?: unknown }): AgentProfile {
   const name = (input.name ?? '').trim();
   if (!name || name.length > 40) throw new Error('档案名称需为 1-40 个字符');
   const image = (input.image ?? '').trim();
@@ -485,7 +518,7 @@ export function saveAgentProfile(input: { id?: string; name?: string; image?: st
   if (!id) {
     do id = `p_${randomUUID().slice(0, 8)}`; while (list.some((p) => p.id === id));
   }
-  const profile: AgentProfile = { id, name, image, acpCommand, model };
+  const profile: AgentProfile = { id, name, image, acpCommand, model, mounts: normalizeMounts(input.mounts) };
   const index = list.findIndex((p) => p.id === id);
   if (index >= 0) list[index] = profile; else list.push(profile);
   settings.agentProfiles = list;

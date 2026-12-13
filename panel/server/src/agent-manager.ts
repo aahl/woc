@@ -494,6 +494,7 @@ export class AgentManager {
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges'],
           NetworkMode: network,
+          Binds: profile.mounts.map((m) => `${m.hostPath}:${m.containerPath}:${m.readOnly ? 'ro' : 'rw'}`),
           Memory: 1024 * 1024 * 1024,
           PidsLimit: 256,
         },

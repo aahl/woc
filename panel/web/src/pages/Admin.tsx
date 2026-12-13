@@ -1282,6 +1282,7 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
   const [runtime, setRuntime] = useState<AgentRuntimeStatus | null>(null);
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [editProf, setEditProf] = useState<AgentProfile | null>(null);
+  const [mountText, setMountText] = useState('');
   const [pick, setPick] = useState('');
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState('');
@@ -1342,6 +1343,11 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
     } finally {
       setBusy('');
     }
+  };
+
+  const openProfile = (p: AgentProfile) => {
+    setEditProf({ ...p });
+    setMountText(p.mounts.map((m) => `${m.hostPath}:${m.containerPath}${m.readOnly ? '' : ':rw'}`).join('\n'));
   };
 
   const guard = accounts?.guard;
@@ -1421,9 +1427,9 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
                     {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                   </select>
                   {(() => { const cur = profiles.find((p) => p.id === (cfg.profileId ?? 'default')); return cur && cur.id !== 'default'
-                    ? <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf({ ...cur })}>编辑档案</button>
+                    ? <button type="button" className="btn-text" disabled={!!busy} onClick={() => openProfile(cur)}>编辑档案</button>
                     : null; })()}
-                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf({ id: '', name: '新档案', image: '', acpCommand: '', model: '' })}>新建档案</button>
+                  <button type="button" className="btn-text" disabled={!!busy} onClick={() => openProfile({ id: '', name: '新档案', image: '', acpCommand: '', model: '', mounts: [] })}>新建档案</button>
                 </div>
                 {(() => {
                   const cur = profiles.find((p) => p.id === (cfg.profileId ?? 'default'));
@@ -1445,9 +1451,17 @@ function AgentPanel({ inst, onClose, onChanged }: { inst: InstanceWithStatus; on
                     <input className="input" value={editProf.acpCommand} onChange={(e) => setEditProf({ ...editProf, acpCommand: e.target.value })} />
                     <div className="field-label" style={{ marginTop: 6 }}>默认模型（留空用 agent 默认）</div>
                     <input className="input" value={editProf.model} onChange={(e) => setEditProf({ ...editProf, model: e.target.value })} />
+                    <div className="field-label" style={{ marginTop: 6 }}>目录映射（每行一条，宿主:容器，末尾加 :rw 可写）</div>
+                    <textarea className="input" rows={3} value={mountText} onChange={(e) => setMountText(e.target.value)} placeholder="/volume1/docker/woc-agent-auth/opencode:/home/agent/.local/share/opencode" />
+                    <div className="muted small" style={{ marginTop: 4 }}>默认只读；挂载 docker.sock、根目录、系统目录会被拒绝。</div>
                     <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
                       <button type="button" className="btn" disabled={!!busy} onClick={() => run('saveprofile', async () => {
-                        await api.agentSaveProfile({ id: editProf.id, name: editProf.name, image: editProf.image, acpCommand: editProf.acpCommand, model: editProf.model });
+                        const mounts = mountText.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+                          const parts = line.split(':');
+                          if (parts.length < 2) throw new Error(`映射格式不对：${line}`);
+                          return { hostPath: parts[0], containerPath: parts[1], readOnly: parts[2] !== 'rw' };
+                        });
+                        await api.agentSaveProfile({ id: editProf.id, name: editProf.name, image: editProf.image, acpCommand: editProf.acpCommand, model: editProf.model, mounts });
                         setEditProf(null);
                       })}>保存档案</button>
                       <button type="button" className="btn-text" disabled={!!busy} onClick={() => setEditProf(null)}>取消</button>

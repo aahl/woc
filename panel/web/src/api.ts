@@ -83,12 +83,18 @@ export interface InstanceAgentConfig {
   prompt: string | null;
   chats: Record<string, AgentChatConfig>;
 }
+export interface AgentMount {
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}
 export interface AgentProfile {
   id: string;
   name: string;
   image: string;
   acpCommand: string;
   model: string;
+  mounts: AgentMount[];
 }
 export interface AgentAccountItem {
   account: string;
