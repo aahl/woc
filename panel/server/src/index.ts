@@ -855,6 +855,7 @@ app.put('/api/admin/agent/profiles', async (req, reply) => {
       acpCommand: body.acpCommand,
       model: body.model,
       mounts: body.mounts,
+      preinstall: body.preinstall,
     });
     for (const inst of listInstances()) {
       if (inst.agentEnabled) await agentManager?.update(inst);

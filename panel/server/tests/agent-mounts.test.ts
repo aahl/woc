@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizeMounts } from '../src/store.js';
+import { normalizeMounts, normalizePreinstall } from '../src/store.js';
 
 test('agent mounts: read-only by default, rw opt-in, rejects dangerous paths', () => {
   const mounts = normalizeMounts([
@@ -25,4 +25,12 @@ test('agent mounts: read-only by default, rw opt-in, rejects dangerous paths', (
   ]) {
     assert.throws(() => normalizeMounts(bad), 'should reject dangerous mount');
   }
+});
+
+test('agent preinstall: trims blank lines and enforces bounds', () => {
+  assert.deepEqual(normalizePreinstall([' npm i -g x ', '', '  ']), ['npm i -g x']);
+  assert.deepEqual(normalizePreinstall(undefined), []);
+  assert.throws(() => normalizePreinstall(['a'.repeat(501)]));
+  assert.throws(() => normalizePreinstall([1 as any]));
+  assert.throws(() => normalizePreinstall(Array.from({ length: 21 }, () => 'echo hi')));
 });

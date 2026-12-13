@@ -23,6 +23,7 @@ import { AgentStateStore } from './agent-state.js';
 const IDLE_MS = 30 * 60_000;
 const MAX_AGE_MS = 6 * 60 * 60_000;
 const MAX_TURNS = 40;
+const PREFIX_VOLUME = (process.env.WOC_AGENT_PREFIX_VOLUME || 'woc-agent-prefix').trim() || 'woc-agent-prefix';
 
 interface ChatSession {
   chat: string;
@@ -68,6 +69,9 @@ export interface AgentSessionView {
 export class AgentManager {
   private readonly instances = new Map<string, InstanceState>();
   private readonly sessions = new Map<string, ChatSession>();
+  private readonly prewarmPromises = new Map<string, Promise<void>>();
+  private prewarmLock: Promise<unknown> = Promise.resolve();
+  private prefixReady: Promise<void> | null = null;
   private readonly log: (line: string) => void;
 
   constructor(
@@ -463,6 +467,8 @@ export class AgentManager {
       const profile = getAgentProfile(inst.defaultProfileId);
       const image = (profile.image || process.env.WOC_AGENT_IMAGE || 'woc-agent-opencode:dev').trim();
       const command = (profile.acpCommand || process.env.WOC_AGENT_ACP_CMD || 'opencode acp').trim();
+      await this.ensurePrefix(image);
+      await this.prewarm(profile, image, network);
       container = await dockerClient.createContainer({
         Image: image,
         Cmd: ['sh', '-lc', `export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH; ${command}`],
@@ -494,7 +500,10 @@ export class AgentManager {
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges'],
           NetworkMode: network,
-          Binds: profile.mounts.map((m) => `${m.hostPath}:${m.containerPath}:${m.readOnly ? 'ro' : 'rw'}`),
+          Binds: [
+            `${PREFIX_VOLUME}:/opt/agents:ro`,
+            ...profile.mounts.map((m) => `${m.hostPath}:${m.containerPath}:${m.readOnly ? 'ro' : 'rw'}`),
+          ],
           Memory: 1024 * 1024 * 1024,
           PidsLimit: 256,
         },
@@ -547,6 +556,100 @@ export class AgentManager {
       this.log(`[agent] ${inst.id}/${chat} start failed: ${String(e?.message || e)}`);
       return null;
     }
+  }
+
+  /** /opt/agents 共享卷：首次创建后把属主改为 10001，再交给非 root 的预装容器。 */
+  private async ensurePrefix(image: string): Promise<void> {
+    if (!this.prefixReady) {
+      this.prefixReady = (async () => {
+        try {
+          await dockerClient.getVolume(PREFIX_VOLUME).inspect();
+        } catch {
+          await dockerClient.createVolume({ Name: PREFIX_VOLUME, Labels: { 'woc.agent.prefix': '1' } });
+        }
+        const init = await dockerClient.createContainer({
+          Image: image,
+          User: '0',
+          Cmd: ['sh', '-c', 'chown -R 10001:10001 /opt/agents'],
+          HostConfig: { AutoRemove: true, Binds: [`${PREFIX_VOLUME}:/opt/agents:rw`], NetworkMode: 'none' },
+          Labels: { 'woc.agent': '1', 'woc.agent.prefix': 'init' },
+        });
+        try {
+          await init.start();
+          const result = await init.wait();
+          if (result?.StatusCode !== 0) throw new Error('prefix_volume_chown_failed');
+        } finally {
+          await init.remove({ force: true }).catch(() => {});
+        }
+      })().catch((e) => {
+        this.prefixReady = null;
+        throw e;
+      });
+    }
+    await this.prefixReady;
+  }
+
+  /** 预装：同一份命令只跑一次；标记文件放在共享卷里，跨面板重启也有效。 */
+  private async prewarm(profile: ReturnType<typeof getAgentProfile>, image: string, network: string): Promise<void> {
+    if (!profile.preinstall.length) return;
+    const hash = createHash('sha256')
+      .update(JSON.stringify([image, profile.preinstall]))
+      .digest('hex')
+      .slice(0, 16);
+    const existing = this.prewarmPromises.get(hash);
+    if (existing) return existing;
+
+    const run = async () => {
+      const marker = `/opt/agents/.woc-prewarm/${hash}.done`;
+      const script = [
+        'set -e',
+        'export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH',
+        `if [ -f "${marker}" ]; then exit 0; fi`,
+        ...profile.preinstall,
+        'mkdir -p /opt/agents/.woc-prewarm',
+        `touch "${marker}"`,
+      ].join('\n');
+      const container = await dockerClient.createContainer({
+        Image: image,
+        User: '10001:10001',
+        Cmd: ['sh', '-lc', script],
+        Env: ['HOME=/home/agent', 'NPM_CONFIG_PREFIX=/opt/agents', 'NPM_CONFIG_CACHE=/tmp/npm-cache'],
+        HostConfig: {
+          AutoRemove: false,
+          ReadonlyRootfs: true,
+          Tmpfs: {
+            '/tmp': 'rw,size=512m,uid=10001,gid=10001,mode=1777',
+            '/home/agent': 'rw,size=256m,uid=10001,gid=10001,mode=0700',
+          },
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges'],
+          NetworkMode: network,
+          Binds: [`${PREFIX_VOLUME}:/opt/agents:rw`],
+          Memory: 1024 * 1024 * 1024,
+          PidsLimit: 256,
+        },
+        Labels: { 'woc.agent': '1', 'woc.agent.prewarm': hash },
+      });
+      try {
+        await container.start();
+        const result = await container.wait();
+        if (result?.StatusCode !== 0) {
+          const logs = await container.logs({ stdout: true, stderr: true }).catch(() => Buffer.alloc(0));
+          const tail = String(logs).slice(-800).replace(/\s+/g, ' ');
+          throw new Error(`preinstall_failed(${result?.StatusCode}): ${tail}`);
+        }
+        this.log(`[agent] preinstall ready ${hash}`);
+      } finally {
+        await container.remove({ force: true }).catch(() => {});
+      }
+    };
+    const promise = this.prewarmLock.then(run).catch((e) => {
+      this.prewarmPromises.delete(hash);
+      throw e;
+    });
+    this.prewarmLock = promise.catch(() => {});
+    this.prewarmPromises.set(hash, promise);
+    return promise;
   }
 
   private async closeSession(key: string, session: ChatSession): Promise<void> {

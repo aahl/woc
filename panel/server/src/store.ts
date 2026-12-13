@@ -106,6 +106,8 @@ export interface AgentProfile {
   model: string;
   /** 宿主目录映射（默认只读）；只允许 admin 配 */
   mounts: AgentMount[];
+  /** 预装命令（逐条 sh -lc）；空 = 不预装 */
+  preinstall: string[];
 }
 
 export interface Settings {
@@ -460,6 +462,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   acpCommand: '',
   model: '',
   mounts: [],
+  preinstall: [],
 };
 
 function ensureSettings(): Settings {
@@ -500,7 +503,21 @@ export function normalizeMounts(raw: unknown): AgentMount[] {
   return out;
 }
 
-export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string; mounts?: unknown }): AgentProfile {
+export function normalizePreinstall(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 20) throw new Error('预装命令最多 20 条');
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new Error('预装命令必须是字符串');
+    const line = item.trim();
+    if (!line) continue;
+    if (line.length > 500 || line.includes('\u0000')) throw new Error('预装命令不合法');
+    out.push(line);
+  }
+  return out;
+}
+
+export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string; mounts?: unknown; preinstall?: unknown }): AgentProfile {
   const name = (input.name ?? '').trim();
   if (!name || name.length > 40) throw new Error('档案名称需为 1-40 个字符');
   const image = (input.image ?? '').trim();
@@ -518,7 +535,7 @@ export function saveAgentProfile(input: { id?: string; name?: string; image?: st
   if (!id) {
     do id = `p_${randomUUID().slice(0, 8)}`; while (list.some((p) => p.id === id));
   }
-  const profile: AgentProfile = { id, name, image, acpCommand, model, mounts: normalizeMounts(input.mounts) };
+  const profile: AgentProfile = { id, name, image, acpCommand, model, mounts: normalizeMounts(input.mounts), preinstall: normalizePreinstall(input.preinstall) };
   const index = list.findIndex((p) => p.id === id);
   if (index >= 0) list[index] = profile; else list.push(profile);
   settings.agentProfiles = list;

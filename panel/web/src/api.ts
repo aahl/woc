@@ -95,6 +95,7 @@ export interface AgentProfile {
   acpCommand: string;
   model: string;
   mounts: AgentMount[];
+  preinstall: string[];
 }
 export interface AgentAccountItem {
   account: string;
