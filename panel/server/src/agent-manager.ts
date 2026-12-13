@@ -467,8 +467,10 @@ export class AgentManager {
       const profile = getAgentProfile(inst.defaultProfileId);
       const image = (profile.image || process.env.WOC_AGENT_IMAGE || 'woc-agent-opencode:dev').trim();
       const command = (profile.acpCommand || process.env.WOC_AGENT_ACP_CMD || 'opencode acp').trim();
-      await this.ensurePrefix(image);
-      await this.prewarm(profile, image, network);
+      if (profile.preinstall.length) {
+        await this.ensurePrefix(image);
+        await this.prewarm(profile, image, network);
+      }
       container = await dockerClient.createContainer({
         Image: image,
         Cmd: ['sh', '-lc', `export PATH=/opt/agents/bin:/opt/agents/node_modules/.bin:$PATH; ${command}`],
@@ -501,7 +503,7 @@ export class AgentManager {
           SecurityOpt: ['no-new-privileges'],
           NetworkMode: network,
           Binds: [
-            `${PREFIX_VOLUME}:/opt/agents:ro`,
+            ...(profile.preinstall.length ? [`${PREFIX_VOLUME}:/opt/agents:ro`] : []),
             ...profile.mounts.map((m) => `${m.hostPath}:${m.containerPath}:${m.readOnly ? 'ro' : 'rw'}`),
           ],
           Memory: 1024 * 1024 * 1024,

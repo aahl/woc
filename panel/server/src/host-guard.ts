@@ -125,16 +125,12 @@ function isInternalUpstreamHost(host: string): boolean {
 // 登录拿到会话、调用管理接口。所以 Host 是外部域名时一律不看 X-Forwarded-Host。
 export function isRequestHostAllowed(
   hostHeader: string | undefined,
-  forwardedHostHeader: string | string[] | undefined,
+  _forwardedHostHeader: string | string[] | undefined,
   allowlist: string[],
 ): boolean {
   const host = parseHost(hostHeader);
   if (isAllowedHost(host, allowlist)) return true;
-  if (!isInternalUpstreamHost(host)) return false;
-  let xfh = Array.isArray(forwardedHostHeader) ? forwardedHostHeader[0] : forwardedHostHeader;
-  if (xfh) {
-    xfh = xfh.split(',')[0]; // 多级代理链取第一个（最初的客户端 Host）
-    if (isAllowedHost(parseHost(xfh), allowlist)) return true;
-  }
-  return false;
+  // 单段容器名 / IP 字面量 / localhost 不可能被 DNS-rebinding 利用（攻击者的 Host 必然是多段域名），
+  // 直接放行；否则 agent 容器访问 http://woc-panel:8080/mcp 会被 400 挡掉。
+  return isInternalUpstreamHost(host);
 }

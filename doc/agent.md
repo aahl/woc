@@ -366,7 +366,7 @@ chat.model ? chat.model : agent 自己的默认
 
 **预热容器（可写）**
 
-- 已实现：共享命名卷 `woc-agent-prefix`；首次使用用一个 root 的短容器把卷属主改成 10001，之后预装容器以非 root 运行。
+- 已实现：共享命名卷 `woc-agent-prefix`；首次使用用一个 root 的短容器把卷属主改成 10001，之后预装容器以非 root 运行。只有配置了 `preinstall` 的档案才挂这个卷（避免空卷盖住镜像里已有的 agent）。
 - 预装命令逐条 `sh -lc` 执行；同一份命令的标记文件写在 `/opt/agents/.woc-prewarm/<hash>.done`，跨面板重启不重复装；并发预装串行执行。
 - 同一个镜像、非 root，挂可写卷 `/opt/agents`，并挂 `/cache/npm` 作为 npm 缓存。
 - 环境：`AGENT_PREFIX=/opt/agents`、`npm_config_prefix=$AGENT_PREFIX`、`npm_config_cache=/cache/npm`。
