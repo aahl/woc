@@ -1067,6 +1067,31 @@ export function countHeaderInkPixels(buf: Buffer): { bg: number; inkPixels: numb
   return { bg, inkPixels, totalPixels };
 }
 
+// 粘贴图片后输入区里会出现一条很高的闪烁光标，它只占 1~2 列、几乎贯穿整个编辑区；
+// 3 帧采样不一定能避开（图片草稿的光标节奏比文字慢），所以把这种“整条窄竖条”差异视为光标闪烁。
+export function isCaretOnlyEditorDiff(a: Buffer, b: Buffer, width: number, height: number): boolean {
+  if (width <= 0 || height <= 0 || a.length !== width * height || b.length !== width * height) return false;
+  let minX = width, maxX = -1, minY = height, maxY = -1, count = 0;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (a[row + x] !== b[row + x]) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        count++;
+      }
+    }
+  }
+  if (count === 0) return false;
+  const cols = maxX - minX + 1;
+  const rows = maxY - minY + 1;
+  if (cols > 3) return false;
+  if (rows < Math.max(8, Math.floor(height * 0.5))) return false;
+  return count >= Math.ceil(rows * 0.8);
+}
+
 // 对比草稿期与确认期的会话指纹：
 // 1. 窗口/屏幕/裁剪区几何必须完全一致（否则 window_geometry_mismatch）；
 // 2. HEADER 原生 1:1 灰度图逐像素精确比对，零容差（diffPixels === 0，差 1 像素即 session_fingerprint_mismatch）；
@@ -1165,7 +1190,10 @@ export function compareSessionFingerprints(
     const meanAbsDiff = Number((absSum / expectedEditorLen).toFixed(4));
     const changedPixelRatio = Number((changedPixels20 / expectedEditorLen).toFixed(4));
     const enforced = maxEditorDiff !== null;
-    const match = !enforced || diffPixels <= maxEditorDiff;
+    const match =
+      !enforced ||
+      diffPixels <= maxEditorDiff ||
+      isCaretOnlyEditorDiff(draft.editorGray, live.editorGray, draft.editorRegion.width, draft.editorRegion.height);
     editorCheck = {
       enforced,
       match,

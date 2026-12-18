@@ -904,6 +904,22 @@ test('computeHeaderRegion, countHeaderInkPixels, exact 1:1 header match (0px tol
   assert.equal(tinyOk.editorCheck.diffPixels, 4);
   assert.equal(compareSessionFingerprints(fpA, fpTinyDiff, { editorMaxDiffPixels: 3 }).match, false);
 
+  // 粘贴图片后输入区里的闪烁光标是一条很高的窄竖条；这种差异按光标闪烁忽略，其它改动仍然拒绝
+  const caretEditor = Buffer.from(fpA.editorGray);
+  for (let y = 0; y < 82; y++) {
+    caretEditor[y * 1493 + 100] = 20;
+    caretEditor[y * 1493 + 101] = 20;
+  }
+  const fpCaret = makeTestFingerprint({ headerGray: Buffer.from(fpA.headerGray), editorGray: caretEditor });
+  const caretCmp = compareSessionFingerprints(fpA, fpCaret);
+  assert.equal(caretCmp.match, true);
+  assert.equal(caretCmp.editorCheck.diffPixels, 164);
+  // 同样是窄竖条，但只占几行就不能当光标忽略
+  const shortBar = Buffer.from(fpA.editorGray);
+  for (let y = 0; y < 4; y++) shortBar[y * 1493 + 100] = 20;
+  const fpShortBar = makeTestFingerprint({ headerGray: Buffer.from(fpA.headerGray), editorGray: shortBar });
+  assert.equal(compareSessionFingerprints(fpA, fpShortBar).match, false);
+
   // header_digest identifies the title bitmap only: same header -> same digest, 1px change -> different digest
   assert.match(fpA.headerDigest, /^[0-9a-f]{32}$/);
   assert.equal(fpA.headerDigest, fpEditedEditor.headerDigest);
