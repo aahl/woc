@@ -66,6 +66,8 @@ export interface EventStreamDeps {
   maxConnections?: number;
   connectsPerMinute?: number;
   heartbeatMs?: number;
+  /** chat=* 会话名单的刷新间隔，默认 60s（新拉的群无需重启/重连即可被发现） */
+  chatsRefreshMs?: number;
 }
 
 interface Sub {
@@ -112,6 +114,7 @@ const DEFAULT_QUEUE = 200;
 const DEFAULT_MAX_CONNECTIONS = 8;
 const DEFAULT_CONNECTS_PER_MINUTE = 10;
 const DEFAULT_HEARTBEAT_MS = 15000;
+const DEFAULT_CHATS_REFRESH_MS = 60_000;
 const FAILURE_LIMIT = 10;
 
 function sseFrame(event: string, data: unknown, id?: number): string {
@@ -151,12 +154,14 @@ export class EventHub {
   private readonly maxConnections: number;
   private readonly connectsPerMinute: number;
   private readonly heartbeatMs: number;
+  private readonly chatsRefreshMs: number;
 
   private readonly subs = new Map<number, Sub>();
   private readonly consumers = new Map<number, ConsumerEntry>();
   private readonly ring: RingEntry[] = [];
   private readonly cursors = new Map<string, number>(); // `${instanceId}\0${chat}`
   private readonly allChats = new Map<string, string[]>();
+  private readonly allChatsAt = new Map<string, number>();
   private readonly connects: number[] = [];
   private readonly failures = new Map<string, number>();
 
@@ -179,6 +184,7 @@ export class EventHub {
     this.maxConnections = deps.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
     this.connectsPerMinute = deps.connectsPerMinute ?? DEFAULT_CONNECTS_PER_MINUTE;
     this.heartbeatMs = deps.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    this.chatsRefreshMs = deps.chatsRefreshMs ?? DEFAULT_CHATS_REFRESH_MS;
   }
 
   get connectionCount(): number {
@@ -495,12 +501,19 @@ export class EventHub {
         this.fail(instanceId, subs, consumers, 'chat_required', '该版本不支持 chat=*，请显式指定会话');
         return;
       }
-      if (!this.allChats.has(instanceId)) {
+      const cached = this.allChats.has(instanceId);
+      const stale = this.now() - (this.allChatsAt.get(instanceId) ?? 0) >= this.chatsRefreshMs;
+      if (!cached || stale) {
         try {
           this.allChats.set(instanceId, await this.deps.listChats(inst));
+          this.allChatsAt.set(instanceId, this.now());
         } catch (e: any) {
-          this.fail(instanceId, subs, consumers, 'sync_failed', String(e?.message || e));
-          return;
+          if (!cached) {
+            this.fail(instanceId, subs, consumers, 'sync_failed', String(e?.message || e));
+            return;
+          }
+          // 刷新失败沿用旧名单，下一轮再试
+          this.log(`[events] refresh chats failed instance=${instanceId}: ${e?.message || e}`);
         }
       }
     }

@@ -2441,6 +2441,8 @@ const eventHub = registerEventStream(app, {
   panelVersion: CURRENT_VERSION,
   // 轮询间隔可调：默认 5 s；调大省 CPU，调小只影响「库变了之后多久推送」
   pollIntervalMs: Number(process.env.WOC_EVENTS_POLL_MS || 5000),
+  // chat=* 会话名单刷新间隔：默认 60 s；调大减少实例内查询次数，调小更快发现新群
+  chatsRefreshMs: Number(process.env.WOC_EVENTS_CHATS_REFRESH_MS || 60000),
 });
 
 // ---------- MCP 端点（POST /mcp）：没设 MCP_AUTH_TOKEN 时不注册；写工具另需 MCP_ALLOW_WRITE=1（见 mcp.ts） ----------

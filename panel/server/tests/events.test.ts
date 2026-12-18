@@ -398,3 +398,44 @@ test('internal consumer receives messages without an SSE connection', async () =
     await shutdown(app, hub);
   }
 });
+
+test('chat=* refreshes the chat list so newly created groups arrive without reconnecting', async () => {
+  const NEW = '999999999@chatroom';
+  let listCalls = 0;
+  let sentNew = false;
+  const { app, hub, port } = await build({
+    pollIntervalMs: 20,
+    chatsRefreshMs: 40,
+    listChats: async () => {
+      listCalls += 1;
+      return listCalls === 1 ? [CHAT] : [CHAT, NEW];
+    },
+    fetchMessages: async (_inst, chats) => {
+      const out: WatchMessage[] = [];
+      const meta: Record<string, { name: string; next_cursor: number; latest: number }> = {};
+      for (const c of chats) {
+        if (c.chat !== NEW) continue;
+        if (c.since < 0) {
+          meta[c.chat] = { name: '新群', next_cursor: 5, latest: 5 };
+        } else if (!sentNew) {
+          sentNew = true;
+          out.push(message(6, { chat: NEW, chat_name: '新群', mention_self: true }));
+          meta[c.chat] = { name: '新群', next_cursor: 6, latest: 6 };
+        }
+      }
+      return { ok: true, chats: meta, messages: out };
+    },
+  });
+  const client = connect(port, `instance_id=inst1&chat=*&mention=self`);
+  try {
+    await waitFor(
+      () => client.events.some((e) => e.event === 'woc/message' && e.data.params.chat === NEW),
+      3000,
+      'message from new chat',
+    );
+    assert.ok(listCalls >= 2, 'listChats 必须周期刷新');
+  } finally {
+    client.close();
+    await shutdown(app, hub);
+  }
+});
