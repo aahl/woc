@@ -82,24 +82,42 @@ def _guess(payload: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _is_wxgf(payload: bytes) -> bool:
+    """微信新图片容器：解密后以 `wxgf` 开头，内部是 HEVC，需转码。"""
+    return payload[:4] == b"wxgf"
+
+
 def decode_v2(blob: bytes, files_root: Path, account: str) -> bytes:
-    """解一个 V2 图片容器；失败抛 MediaError（调用方决定是否试下一个文件）。"""
+    """解一个 V2 图片容器；失败抛 MediaError（调用方决定是否试下一个文件）。
+
+    布局：15 字节头 + AES-128-ECB 密文（AES 段按 PKCS7 补齐到 16 字节整数倍，
+    已对齐时也要多一块 16 字节的 0x10 填充）+ 单字节 XOR 段。AES 解密后必须去
+    PKCS7 填充；保留填充会在图中间夹 16 个 0x10 字节导致整张图花屏。
+    """
     if blob[:6] != b"\x07\x08V2\x08\x07":
         raise MediaError("v2_bad_magic", f"头 {blob[:6].hex()}")
     aes_size = int.from_bytes(blob[6:10], "little")
     xor_size = int.from_bytes(blob[10:14], "little")
-    if len(blob) != 15 + aes_size + 16 + xor_size:
-        raise MediaError("v2_bad_length", f"{len(blob)} != 15+{aes_size}+16+{xor_size}")
+    cipher_len = aes_size + (16 - aes_size % 16)
+    if len(blob) != 15 + cipher_len + xor_size:
+        raise MediaError(
+            "v2_bad_length",
+            f"{len(blob)} != 15+{cipher_len}+{xor_size} (aes_size={aes_size})",
+        )
     errors = []
     for _code, key, xor in _image_keys(files_root, account):
         try:
             c = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
-            head = c.update(blob[15:15 + aes_size + 16]) + c.finalize()
-            payload = head + bytes(b ^ xor for b in blob[15 + aes_size + 16:])
-            if _guess(payload):
+            head = c.update(blob[15:15 + cipher_len]) + c.finalize()
+            pad = head[-1]
+            if not (1 <= pad <= 16 and head[-pad:] == bytes([pad]) * pad):
+                errors.append(f"pad:{key[:4].hex()}")
+                continue
+            payload = head[:-pad] + bytes(b ^ xor for b in blob[15 + cipher_len:])
+            if _guess(payload) or _is_wxgf(payload):
                 return payload
             errors.append(key[:4].hex())
-        except Exception as exc:  # 密钥错误时解密本身不抛，靠魔数判定
+        except Exception as exc:  # 密钥错误时解密本身不抛，靠填充/魔数判定
             errors.append(str(exc))
     keys = _image_keys(files_root, account)
     raise MediaError("v2_decode_failed", f"试了 {len(keys)} 把密钥: {errors}")
@@ -274,9 +292,12 @@ def locate(
             if len(payload) > MEDIA_MAX_MB * 1024 * 1024:
                 raise MediaError("media_too_large", f"{len(payload)} B")
             guessed = _guess(payload)
+            if guessed is None and _is_wxgf(payload):
+                converted = _wxgf_to_image(payload)
+                if converted is not None:
+                    payload = converted
+                    guessed = _guess(payload)
             mime, ext = guessed if guessed else ("application/octet-stream", "bin")
-            if mime == "application/octet-stream" and b"wxgf" in payload[:16]:
-                payload, mime, ext = _wxgf_to_png(payload), "image/png", "png"
             tmp = store.tmp_dir(root)
             out = tmp / f"{md5}.{ext}"
             out.write_bytes(payload)
@@ -357,23 +378,23 @@ def peek(
             "create_time": info["create_time"], "exists": False}
 
 
-def _wxgf_to_png(payload: bytes) -> bytes:
-    """wxgf 内部是 HEVC Annex-B：扫起始码交给 ffmpeg 抽首帧；失败原样返回。"""
-    try:
-        import io
+def _wxgf_to_image(payload: bytes) -> bytes | None:
+    """wxgf 内部是 HEVC Annex-B：扫起始码交给 ffmpeg 抽首帧；转不出可识别的图片返回 None。
 
+    ffmpeg 的 image2 输出到管道时默认是 JPEG（不是 PNG）；这里按实际输出字节交给 _guess。
+    """
+    try:
         start = payload.find(b"\x00\x00\x00\x01")
         if start < 0:
             start = payload.find(b"\x00\x00\x01")
         if start < 0:
-            return payload
+            return None
         proc = subprocess.run(
             ["ffmpeg", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0", "-frames:v", "1", "-f", "image2", "pipe:1"],
             input=payload[start:], capture_output=True, timeout=15,
         )
-        if proc.returncode == 0 and proc.stdout.startswith(b"\x89PNG"):
+        if proc.returncode == 0 and _guess(proc.stdout):
             return proc.stdout
-        _ = io  # noqa
     except Exception:
         pass
-    return payload
+    return None

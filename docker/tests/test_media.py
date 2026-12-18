@@ -32,18 +32,20 @@ def aes_key() -> bytes:
 
 
 def make_v2(payload: bytes) -> bytes:
-    """按实测布局造一个 V2 容器：15 头 + AES(aes_size+16) + XOR。"""
+    """按实测布局造一个 V2 容器：15 头 + AES(PKCS7 对齐) + XOR。"""
     key = aes_key()
     xor = int(CODE) & 0xFF
     aes_size = 32
-    head_region = payload[: aes_size + 16]
-    if len(head_region) < aes_size + 16:
-        head_region = head_region + b"\x00" * (aes_size + 16 - len(head_region))
+    head_plain = payload[:aes_size]
+    if len(head_plain) < aes_size:
+        head_plain = head_plain + b"\x00" * (aes_size - len(head_plain))
+    pad = 16 - len(head_plain) % 16
+    head_plain += bytes([pad]) * pad  # 已对齐时补一整块 0x10
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-    aes_blob = enc.update(head_region) + enc.finalize()
-    tail = bytes(b ^ xor for b in payload[aes_size + 16:])
+    aes_blob = enc.update(head_plain) + enc.finalize()
+    tail = bytes(b ^ xor for b in payload[aes_size:])
     return (
         b"\x07\x08V2\x08\x07"
         + aes_size.to_bytes(4, "little")
@@ -210,6 +212,11 @@ def main() -> int:
     except media.MediaError as exc:
         assert exc.code in ("v2_decode_failed", "v2_bad_length"), exc.code
     print("7. 坏容器明确报错 ✓")
+
+    # 7b) wxgf 新图片格式：解密后应被接受（后续再转码），不能当成密钥错误
+    wxgf = b"wxgf\x13\x00\x02" + b"\x00" * 60
+    assert media.decode_v2(make_v2(wxgf), files, ACCOUNT) == wxgf
+    print("7b. wxgf 容器解密放行 ✓")
 
     # 6b) peek 文件消息
     pf = media.peek(reader, files, CHAT, 5)
