@@ -9,7 +9,7 @@ import { unlink } from 'node:fs/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
-import { msgdbStatus, msgdbQuery, msgdbMediaLocate, type MsgdbResult } from './msgdb.js';
+import { msgdbStatus, msgdbQuery, msgdbMediaLocate, fileStreamFromContainer, type MediaLocate, type MsgdbResult } from './msgdb.js';
 import { signMediaId } from './media-handle.js';
 import { AgentSessions, bearerValue, type AgentScope } from './agent-token.js';
 import type { ClipboardTextResult, RuntimeState, TransferFile, WechatStatus } from './docker.js';
@@ -155,6 +155,29 @@ const DEFAULT_SEND_MIN_INTERVAL_MS = 3_000;
 const MAX_VIDEO_SEND_BYTES = 100 * 1024 * 1024;
 const VIDEO_TOKEN_TTL_MS = 10 * 60_000;
 const MAX_VIDEO_TOKENS = 32; // 100 MiB cap on a video file dispatched from the instance
+const MAX_MEDIA_BASE64_BYTES = 10 * 1024 * 1024;
+
+async function readMediaFileBytes(inst: Instance, path: string, maxBytes = MAX_MEDIA_BASE64_BYTES): Promise<Buffer | null> {
+  const stream = await fileStreamFromContainer(inst, path);
+  if (!stream) return null;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer | string>) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        (stream as unknown as { destroy?: () => void }).destroy?.();
+        throw new Error('media_too_large');
+      }
+      chunks.push(buf);
+    }
+  } catch (e: any) {
+    if (e?.message === 'media_too_large') throw e;
+    return null;
+  }
+  return Buffer.concat(chunks);
+}
 
 export interface ControlLockInfo {
   active: boolean;
@@ -191,6 +214,9 @@ export interface McpDeps {
   instanceLogs: (inst: Instance, tail?: number) => Promise<string>;
   readInstanceLog: (id: string) => string;
   listInstanceFiles: (inst: Instance) => Promise<TransferFile[]>;
+  /** Test hooks for woc_get_media; production defaults use msgdbMediaLocate / fileStreamFromContainer. */
+  locateMedia?: (inst: Instance, chat: string, localId: number, account?: string) => Promise<MediaLocate>;
+  readMediaBytes?: (inst: Instance, path: string) => Promise<Buffer | null>;
   wechatWindowInfo: (inst: Instance) => Promise<WechatWindowInfo>;
   captureInstanceScreenshot: (inst: Instance, opts?: ScreenshotOptions) => Promise<ScreenshotResult>;
   readClipboardImage?: (inst: Instance) => Promise<Buffer>;
@@ -599,7 +625,7 @@ export const MCP_DB_TOOLS: Tool[] = [
   {
     name: 'woc_get_media',
     description:
-      'Locate a media or attachment message (image/video/file) and return metadata plus a signed download URL. Images are returned as thumbnails unless the original was downloaded in the client (variant field says which). Videos are the plaintext mp4; files are returned as-is with mime inferred from the extension. The URL is absolute, works without auth until it expires (24h), and can be GET directly to fetch the bytes. Does not return base64.',
+      'Locate a media or attachment message (image/video/file) and return metadata plus a signed download URL. Images are returned as thumbnails unless the original was downloaded in the client (variant field says which). Videos are the plaintext mp4; files are returned as-is with mime inferred from the extension. The URL is absolute, works without auth until it expires (24h), and can be GET directly to fetch the bytes. Set base64=true to also return the bytes base64-encoded (up to 10 MiB).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -607,6 +633,7 @@ export const MCP_DB_TOOLS: Tool[] = [
         chat: { type: 'string', description: 'Chat username where the media message lives.' },
         local_id: { type: 'number', description: 'Message local_id (from woc_get_messages or an event).' },
         account: { type: 'string' },
+        base64: { type: 'boolean', default: false, description: 'If true, include the media bytes as base64 (up to 10 MiB).' },
       },
       required: ['instance_id', 'chat', 'local_id'],
       additionalProperties: false,
@@ -1507,7 +1534,11 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
         log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=rate_limited`);
         return jsonTextResult({ ok: false, error: 'rate_limited', instance_id: id }, true);
       }
-      const meta = await msgdbMediaLocate(inst, chat, localId, account);
+      if (args.base64 !== undefined && typeof args.base64 !== 'boolean') {
+        return jsonTextResult({ ok: false, error: 'invalid_argument', message: 'base64 must be a boolean' }, true);
+      }
+      const wantBase64 = args.base64 === true;
+      const meta = await (deps.locateMedia ?? msgdbMediaLocate)(inst, chat, localId, account);
       if (!meta.ok) {
         log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=${meta.error}`);
         return jsonTextResult({ ok: false, error: meta.error || 'media_failed', message: meta.message }, true);
@@ -1519,7 +1550,7 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
         kind: String(meta.kind ?? ''),
         create_time: Number(meta.create_time ?? 0),
       });
-      const result = {
+      const result: Record<string, unknown> = {
         ok: true,
         chat,
         local_id: localId,
@@ -1532,6 +1563,37 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
         // 绝对地址（带 origin）才能被 MCP 客户端直接 GET；没推导出 origin 时退回相对路径
         url: mediaId ? `${origin ?? ''}/api/instances/${id}/media?id=${mediaId}` : undefined,
       };
+      if (wantBase64) {
+        if (typeof meta.size === 'number' && meta.size > MAX_MEDIA_BASE64_BYTES) {
+          log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=media_too_large`);
+          return jsonTextResult({ ok: false, error: 'media_too_large', message: `media exceeds ${MAX_MEDIA_BASE64_BYTES} bytes` }, true);
+        }
+        if (typeof meta.path !== 'string') {
+          log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=media_bad_meta`);
+          return jsonTextResult({ ok: false, error: 'media_bad_meta' }, true);
+        }
+        let bytes: Buffer | null;
+        try {
+          bytes = deps.readMediaBytes
+            ? await deps.readMediaBytes(inst, meta.path)
+            : await readMediaFileBytes(inst, meta.path, MAX_MEDIA_BASE64_BYTES);
+        } catch (e: any) {
+          const error = e?.message === 'media_too_large' ? 'media_too_large' : 'media_not_downloaded';
+          log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=${error}`);
+          return jsonTextResult({ ok: false, error }, true);
+        }
+        if (!bytes) {
+          log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=media_not_downloaded`);
+          return jsonTextResult({ ok: false, error: 'media_not_downloaded', message: 'media is not available in the instance' }, true);
+        }
+        if (bytes.length > MAX_MEDIA_BASE64_BYTES) {
+          log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false error=media_too_large`);
+          return jsonTextResult({ ok: false, error: 'media_too_large', message: `media exceeds ${MAX_MEDIA_BASE64_BYTES} bytes` }, true);
+        }
+        result.base64 = bytes.toString('base64');
+        result.encoding = 'base64';
+        result.bytes = bytes.length;
+      }
       log(`[mcp] tool=${toolName} instanceId=${id} chat_hash=${createHash('sha256').update(chat).digest('hex').slice(0, 12)} durationMs=${state.now() - t0} ok=true`);
       return jsonTextResult(result, false);
     }

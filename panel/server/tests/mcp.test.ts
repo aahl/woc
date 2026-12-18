@@ -1902,6 +1902,51 @@ test('db tools are hidden unless MCP_ALLOW_DB_READ=1 and respect MCP_DB_INSTANCE
   }
 });
 
+test('woc_get_media returns optional base64 and enforces the size limit', async () => {
+  const meta = {
+    ok: true, kind: 'image', variant: 'thumb', path: '/tmp/thumb.jpg',
+    size: 5, mime: 'image/jpeg', file_md5: 'abc123', create_time: 1,
+  };
+  let returned: Buffer | null = Buffer.from('hello');
+  let locateMeta: typeof meta = meta;
+  const srv = await buildMockMcpServer({
+    allowDbRead: true,
+    mcpToken: TEST_TOKEN,
+    locateMedia: async () => locateMeta,
+    readMediaBytes: async () => returned,
+  });
+  try {
+    const plain = await mcpCall(srv.url, 'woc_get_media', {
+      instance_id: RUNNING_INST.id, chat: 'chat1', local_id: 42,
+    });
+    assert.equal(plain.ok, true);
+    assert.equal(plain.base64, undefined);
+    assert.match(String(plain.url), /\/api\/instances\/.+\/media\?id=/);
+
+    const withB64 = await mcpCall(srv.url, 'woc_get_media', {
+      instance_id: RUNNING_INST.id, chat: 'chat1', local_id: 42, base64: true,
+    });
+    assert.equal(withB64.ok, true);
+    assert.equal(withB64.base64, Buffer.from('hello').toString('base64'));
+    assert.equal(withB64.encoding, 'base64');
+    assert.equal(withB64.bytes, 5);
+
+    returned = null;
+    const missing = await mcpCall(srv.url, 'woc_get_media', {
+      instance_id: RUNNING_INST.id, chat: 'chat1', local_id: 42, base64: true,
+    });
+    assert.equal(missing.error, 'media_not_downloaded');
+
+    locateMeta = { ...meta, size: 10 * 1024 * 1024 + 1 };
+    const tooBig = await mcpCall(srv.url, 'woc_get_media', {
+      instance_id: RUNNING_INST.id, chat: 'chat1', local_id: 42, base64: true,
+    });
+    assert.equal(tooBig.error, 'media_too_large');
+  } finally {
+    await srv.close();
+  }
+});
+
 test('detectPaneFromStrip finds the list/chat separator from a vertical edge', () => {
   const w = 120;
   const h = 80;
