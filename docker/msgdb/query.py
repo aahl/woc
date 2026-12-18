@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import html
 import json
 import re
 import sqlite3
@@ -100,6 +101,52 @@ def _app_payload(text: str) -> dict:
     return out
 
 
+def _xml_text(value: str) -> str:
+    return html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", value or "")).strip()
+
+
+def _appmsg_kind(text: str) -> int | None:
+    """49 类消息里 appmsg 的 `<type>`（57=引用消息，6=文件，5=链接…）。"""
+    m = re.search(r"<appmsg\b[^>]*>.*?<type>(\d+)</type>", text or "", re.S)
+    return int(m.group(1)) if m else None
+
+
+def _quote_payload(text: str) -> dict | None:
+    """解析引用消息的 refermsg：被引用消息的类型、发送者和可用文字摘要。"""
+    m = re.search(r"<refermsg>(.*?)</refermsg>", text or "", re.S)
+    if not m:
+        return None
+    ref = m.group(1)
+
+    def field(tag: str) -> str:
+        fm = re.search(rf"<{tag}>(.*?)</{tag}>", ref, re.S)
+        return _xml_text(fm.group(1)) if fm else ""
+
+    try:
+        qtype = int(field("type"))
+    except ValueError:
+        qtype = 0
+    content = field("content")
+    snippet = ""
+    if qtype == 1:
+        snippet = " ".join(content.split())[:500]
+    elif qtype == 49:
+        tm = re.search(r"<title>(.*?)</title>", content, re.S)
+        if tm:
+            snippet = _xml_text(tm.group(1))[:500]
+    elif qtype == 3:
+        snippet = "[图片]"
+    elif qtype == 43:
+        snippet = "[视频]"
+    return {
+        "type": TYPE_LABELS.get(qtype, f"type_{qtype}"),
+        "svrid": field("svrid"),
+        "sender": field("chatusr"),
+        "sender_name": field("displayname"),
+        "text": snippet,
+    }
+
+
 def _system_payload(text: str) -> tuple[str | None, str]:
     """系统消息（local_type>=10000）最小解析。
 
@@ -143,6 +190,11 @@ def decode_message(row: sqlite3.Row, is_group: bool) -> dict:
         item["truncated"] = len(body) > TEXT_LIMIT
     elif base_type == 49:
         item.update(_app_payload(text))
+        if _appmsg_kind(text) == 57:
+            item["type"] = "quote"
+            quote = _quote_payload(text)
+            if quote:
+                item["quote"] = quote
         item["text"] = body[:TEXT_LIMIT]
     elif base_type >= 10000:
         # 系统消息：原文保留（XML 或纯文本），另给 sub_type 与可读摘要
@@ -328,6 +380,18 @@ class Reader:
         for item, row in zip(items, rows):
             if not item["sender"]:
                 item["sender"] = sender_map.get(row["real_sender_id"])
+            quote = item.get("quote")
+            if isinstance(quote, dict):
+                svrid = quote.get("svrid")
+                if isinstance(svrid, str) and svrid.isdigit():
+                    try:
+                        hit = con.execute(
+                            f"SELECT local_id FROM {table} WHERE server_id=?", (int(svrid),)
+                        ).fetchone()
+                    except sqlite3.Error:
+                        hit = None
+                    if hit:
+                        quote["local_id"] = int(hit[0])
         names = self._names(sorted({i["sender"] for i in items if i["sender"]}))
         if is_group:
             # 群昵称优先：和界面显示一致；contact 备注/昵称只作回落

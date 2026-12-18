@@ -82,9 +82,11 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 | `instance_id` | 必填 |
 | `chat` | 必填，可重复（`?chat=a&chat=b`）；`chat=*` 表示全部会话，`WOC_EVENTS_CHATS` 非空时禁用 |
 | `mention` | `self` 只推被 @ 的消息；私人聊天只算对方发来的（`is_self=false`），自己发的不算 |
-| `types` | 默认 `text`；图片/视频等只带类型标签，不带内容 |
+| `types` | 默认 `text`；可选 `text` / `image` / `quote`（引用回复，appmsg type 57）/ `app` 等；图片/视频等只带类型标签，不带内容 |
 
 事件：`woc/hello`（连接握手，带当前游标与同步状态）、`woc/message`（80 字摘要 + `chat_name` / `sender_name` + `is_self`）、`woc/gap`（缓冲补不上时明说缺口）、`woc/error`（同步失败，流不断，连续 10 次才断）。
+
+引用消息事件类型为 `quote`，摘要取引用消息的 `<title>`（如 `@AnBot 这图说啥`），群聊 `@` 判定同样识别 `source` 里的 atuserlist 和标题里的昵称；`woc_get_messages` 对这类消息额外返回 `quote` 字段（被引用消息的 `type` / `sender` / `sender_name` / `text` 摘要 / `svrid`，同会话能对上时带 `local_id`，图片等媒体可再用 `woc_get_media` 按该 `local_id` 取）。
 
 - `is_self` 是 **`true` / `false` / `null`**：`false` 才表示确认是别人；`null` 表示这条消息的发送者无法确认（缺 `Name2Id` 列、`real_sender_id` 为空/0/查不到映射、旧镜像没有该字段）。消费方必须把缺字段当 `null`，不能当 `false`。
 

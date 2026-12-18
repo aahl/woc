@@ -77,6 +77,25 @@ def _nickname_mentions(text: str, name: str) -> bool:
     return re.search(r"@" + re.escape(name) + r"(?!\w)", text) is not None
 
 
+def _decode_content(content) -> str:
+    """消息正文可能是 zstd 压缩的 bytes（WCDB_CT_message_content=4）。"""
+    if isinstance(content, str):
+        return content
+    raw = bytes(content or b"")
+    if raw[:4] == b"\x28\xb5\x2f\xfd":
+        unpacked = query.zstd_decompress(raw)
+        if unpacked is not None:
+            return unpacked.decode("utf-8", "replace")
+    return raw.decode("utf-8", "replace")
+
+
+def _app_info(text: str) -> tuple[int | None, str]:
+    """49 类 appmsg 的 (appmsg type, title)；普通链接/文件/引用都走这里。"""
+    if not text:
+        return None, ""
+    return query._appmsg_kind(text), query._app_payload(text).get("title", "")
+
+
 def _at_users(source) -> list[str]:
     """从消息 source 的 msgsource XML 里取被 @ 的对象（wxid / 微信号 / 昵称）。"""
     if not source:
@@ -226,7 +245,7 @@ def collect(
                     sender_id = None
                 cursor = max(cursor, local_id)
                 base_type = int(local_type) & 0xFFFFFFFF
-                text = content if isinstance(content, str) else (content or b"").decode("utf-8", "replace")
+                text = _decode_content(content)
                 sender_name = _sender_name(con, sender_id)
                 sender = sender_name or (str(sender_id) if sender_id not in (None, 0) else "")
                 _, body = query._strip_group_prefix(text, is_group)
@@ -239,18 +258,21 @@ def collect(
                 else:
                     is_self = False
                 ated = _at_users(source)
-                if base_type != 1:
-                    # 只有文本消息参与 @ 判定；系统消息（撤回通知等）不算
+                app_kind, app_title = _app_info(text) if base_type == 49 else (None, "")
+                if base_type not in (1, 49):
+                    # 只有文本和 appmsg（引用/卡片等）参与 @ 判定；系统消息（撤回通知等）不算
                     mention = False
                 elif is_group:
                     mention = is_self is False and bool(ated) and any(u in mine for u in ated)
                     if not mention and is_self is False and not ated and self_name:
-                        mention = _nickname_mentions(text, self_name)
+                        mention = _nickname_mentions(app_title or text, self_name)
                 else:
                     # 私聊没有 atuserlist；只有确认是对方发的才算“有人找你”
                     mention = is_self is False
                 if base_type == 1:
                     preview = " ".join(body.split())[:PREVIEW_LIMIT]
+                elif base_type == 49:
+                    preview = " ".join((app_title or body).split())[:PREVIEW_LIMIT]
                 elif base_type >= 10000:
                     # 系统消息：可读摘要（"X 撤回了一条消息"），没有就退回原文
                     sub, summary = query._system_payload(text)
@@ -260,6 +282,9 @@ def collect(
                 media_info = None
                 if base_type in media_mod.MEDIA_TYPES:
                     media_info = media_mod.peek(reader, files, chat, local_id)
+                msg_type = query.TYPE_LABELS.get(base_type, f"type_{base_type}")
+                if base_type == 49 and app_kind == 57:
+                    msg_type = "quote"
                 out.append(
                     {
                         "chat": chat,
@@ -268,7 +293,7 @@ def collect(
                         "ts": ts,
                         "sender": sender,
                         "sender_name": room.get(sender) or _name(contact_con, sender),
-                        "type": query.TYPE_LABELS.get(base_type, f"type_{base_type}"),
+                        "type": msg_type,
                         "preview": preview,
                         "mention_self": mention,
                         "is_self": is_self,

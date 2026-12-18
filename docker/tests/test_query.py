@@ -109,9 +109,18 @@ def build(root: Path) -> None:
             "real_sender_id INT, create_time INT, message_content, WCDB_CT_message_content INT)"
         )
         if chat == DIRECT:
+            quote_xml = (
+                '<?xml version="1.0"?><msg><appmsg appid="" sdkver="0">'
+                "<title>@AnBot 这图说啥</title><type>57</type>"
+                "<refermsg><type>1</type><svrid>11</svrid><fromusr>direct</fromusr>"
+                "<chatusr>wxid_a</chatusr><displayname>阿A</displayname>"
+                "<content>hello direct</content></refermsg>"
+                "</appmsg></msg>"
+            )
             rows = [
                 (1, 11, 1, 1, 1700000000, "hello direct", 0),
                 (2, 12, 49, 1, 1700000002, '<msg><appmsg><title>链接标题</title><url>https://x</url></appmsg></msg>', 0),
+                (3, 13, 49, 1, 1700000003, quote_xml, 0),
             ]
         else:
             revoke_xml = (
@@ -142,13 +151,24 @@ def main() -> int:
     assert by_chat[GROUP]["name"] == "测试群" and by_chat[GROUP]["is_group"] is True
     print("1. 会话列表与显示名 ✓")
 
-    # 2) 直聊消息：发送者与 49 类解析
+    # 2) 直聊消息：发送者与 49 类解析（普通卡片 + 引用消息）
     direct = reader.get_messages(DIRECT, limit=10)
-    assert [m["text"] for m in direct["messages"]] == ['<msg><appmsg><title>链接标题</title><url>https://x</url></appmsg></msg>', "hello direct"]
-    app = direct["messages"][0]
+    got = {m["local_id"]: m for m in direct["messages"]}
+    assert got[1]["text"] == "hello direct"
+    app = got[2]
     assert app["type"] == "app" and app["title"] == "链接标题" and app["url"] == "https://x"
-    assert direct["messages"][1]["sender"] == "wxid_a" and direct["messages"][1]["sender_name"] == "阿A"
-    print("2. 直聊消息与 49 类解析 ✓")
+    quote = got[3]
+    assert quote["type"] == "quote" and quote["title"] == "@AnBot 这图说啥"
+    assert quote["quote"] == {
+        "type": "text",
+        "svrid": "11",
+        "sender": "wxid_a",
+        "sender_name": "阿A",
+        "text": "hello direct",
+        "local_id": 1,
+    }, quote["quote"]
+    assert got[1]["sender"] == "wxid_a" and got[1]["sender_name"] == "阿A"
+    print("2. 直聊消息与 49 类解析（含引用）✓")
 
     # 3) 群消息：前缀剥离、发送者（群昵称优先）、zstd
     group = reader.get_messages(GROUP, limit=10)
