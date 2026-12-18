@@ -1,4 +1,4 @@
-"""Internal PaddleOCR endpoint; accepts bounded PNG crops, never logs their contents."""
+"""Internal PaddleOCR endpoint; accepts bounded PNG/JPEG crops, never logs their contents."""
 import io
 import os
 import json
@@ -11,7 +11,8 @@ from paddleocr import PaddleOCR
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_PIXELS = 2_000_000
-Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+MAX_INPUT_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_INPUT_PIXELS
 models = os.environ.get("PADDLE_MODELS_DIR", "/models")
 engine = PaddleOCR(
     device="cpu", cpu_threads=2, enable_mkldnn=False,
@@ -38,10 +39,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= MAX_BYTES or self.headers.get_content_type() != "image/png":
+            if not 0 < size <= MAX_BYTES or self.headers.get_content_type() not in ("image/png", "image/jpeg"):
                 raise ValueError("invalid image request")
-            with Image.open(io.BytesIO(self.rfile.read(size)), formats=["PNG"]) as image:
-                if image.width * image.height > MAX_PIXELS:
+            with Image.open(io.BytesIO(self.rfile.read(size)), formats=["PNG", "JPEG"]) as image:
+                if image.width * image.height > MAX_INPUT_PIXELS:
                     raise ValueError("image too large")
                 if url.query:
                     args = parse_qs(url.query, strict_parsing=True)
@@ -51,6 +52,15 @@ class Handler(BaseHTTPRequestHandler):
                     if min(x, y) < 0 or min(w, h) <= 0 or x + w > image.width or y + h > image.height:
                         raise ValueError("crop outside image")
                     image = image.crop((x, y, x + w, y + h))
+                if image.width * image.height > MAX_PIXELS:
+                    scale = (MAX_PIXELS / (image.width * image.height)) ** 0.5
+                    new_size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
+                    while new_size[0] * new_size[1] > MAX_PIXELS:
+                        if new_size[0] >= new_size[1]:
+                            new_size = (new_size[0] - 1, new_size[1])
+                        else:
+                            new_size = (new_size[0], new_size[1] - 1)
+                    image = image.resize(new_size, Image.Resampling.LANCZOS)
                 pixels = np.array(image.convert("RGB"))[:, :, ::-1].copy()
         except (ValueError, OSError, Image.DecompressionBombError):
             self.send_error(400)
