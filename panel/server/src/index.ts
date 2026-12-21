@@ -24,6 +24,15 @@ import {
   listInstances,
   findInstance,
   setInstanceMemLimits,
+  setInstanceWxid,
+  setInstanceAgentEnabled,
+  setInstanceAgentPrompt,
+  setInstanceAgentChat,
+  setInstanceAgentProfile,
+  getInstanceAgentConfig,
+  listAgentProfiles,
+  saveAgentProfile,
+  deleteAgentProfile,
   userInstances,
   userCanAccess,
   createInstance,
@@ -70,6 +79,7 @@ import {
   wechatStatus,
   instanceTarget,
   uploadToInstance,
+  uploadToInstanceMedia,
   listInstanceFiles,
   downloadFromInstance,
   deleteInstanceFile,
@@ -82,6 +92,7 @@ import {
   instanceAcceptsLargePng,
   PASTE_IMAGE_PNG_TOO_BIG,
   readClipboardImage,
+  readClipboardText,
   pasteTextInInstance,
   listOrphanVolumes,
   removeVolume,
@@ -125,6 +136,29 @@ import {
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { agentEnabled } from './agent.js';
+import { registerMcp } from './mcp.js';
+import { registerEventStream } from './events.js';
+import { AccountGuard } from './agent-account.js';
+import { AgentManager } from './agent-manager.js';
+import { AgentStateStore } from './agent-state.js';
+import { msgdbStatus, msgdbQuery, msgdbSync, msgdbSetPassphrase, msgdbForget, msgdbCaptureStart, msgdbCapturePoll, msgdbCaptureCancel, msgdbWatch, msgdbChatNames, msgdbMediaLocate, msgdbAccounts, fileStreamFromContainer } from './msgdb.js';
+import { signMediaId, verifyMediaId } from './media-handle.js';
+import {
+  captureInstanceScreenshot,
+  captureSessionFingerprint,
+  clearInputInInstance,
+  clickInInstance,
+  dockerHealthy,
+  inspectWechatVideo,
+  listWechatVideos,
+  pasteDraftInInstance,
+  pasteDraftImageInInstance,
+  scrollInInstance,
+  sendReturnInInstance,
+  probeFileInInstance,
+  wechatWindowInfo,
+  withInstanceInputLock,
+} from './mcp-desktop.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
 
@@ -346,6 +380,18 @@ app.get('/api/auth/me', async (req, reply) => {
   const u = currentUser(req);
   if (!u) return reply.code(401).send({ error: '未登录' });
   return { user: publicUser(u) };
+});
+
+// ---------- 公开的客户端配置 ----------
+// 只下发非敏感的显示设置：KasmVNC 的 resize 模式（WOC_VNC_RESIZE=remote|scale|off，默认 remote）。
+// 前端在挂载前取一次，避免先用默认值连一次 VNC、把远端分辨率改掉。
+const VNC_RESIZE_MODE = (() => {
+  const v = (process.env.WOC_VNC_RESIZE ?? '').trim().toLowerCase();
+  return v === 'scale' || v === 'off' || v === 'remote' ? v : 'remote';
+})();
+app.get('/api/client-config', async (_req, reply) => {
+  reply.header('Cache-Control', 'no-store, max-age=0');
+  return { vncResize: VNC_RESIZE_MODE };
 });
 
 // ---------- 版本与更新检测 ----------
@@ -740,6 +786,252 @@ app.put('/api/admin/instances/:id/mem-limits', async (req, reply) => {
   }
 });
 
+// 账号探测（仅管理员）：列出实例里的数据账号、登录记录、缓存，只 stat，不解密。
+app.get('/api/admin/instances/:id/agent/accounts', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  return { probe, guard: accountGuard.status(inst.id) };
+});
+
+// 绑定/清除智能体使用的账号（仅管理员）：wxid 是不带目录后缀的微信账号。
+// 绑定前必须能在探测结果里唯一定位到；清除传 wxid=null。
+app.put('/api/admin/instances/:id/agent/account', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const body = (req.body as any) ?? {};
+  if (body.wxid === null) {
+    try {
+      const instance = setInstanceWxid(inst.id, null);
+      accountGuard.clear(inst.id);
+      mcpRuntime?.resumeAgentSends?.(inst.id);
+      await agentManager?.stop(inst.id);
+      return { instance };
+    } catch (e: any) {
+      return reply.code(400).send({ error: e?.message || '清除账号失败' });
+    }
+  }
+  if (typeof body.wxid !== 'string' || !body.wxid.trim()) {
+    return reply.code(400).send({ error: 'wxid 必填；清除请传 null' });
+  }
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  const wxid = body.wxid.trim();
+  const matches = (probe.data_accounts ?? []).filter((a) => a.wxid === wxid);
+  if (matches.length === 0) {
+    return reply.code(400).send({ error: 'account_not_found', message: '探测结果里没有这个 wxid' });
+  }
+  if (matches.length > 1) {
+    return reply.code(400).send({ error: 'account_ambiguous', message: '同一个 wxid 对应多个数据目录，先清理历史目录' });
+  }
+  try {
+    const instance = setInstanceWxid(inst.id, wxid);
+    accountGuard.bind(inst.id, wxid);
+    mcpRuntime?.resumeAgentSends?.(inst.id);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return { instance, probe, guard: accountGuard.status(inst.id) };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '绑定账号失败' });
+  }
+});
+
+// 全局 agent 档案（仅管理员）：镜像 / 启动命令 / 默认模型。改完重启受影响实例的会话。
+app.get('/api/admin/agent/profiles', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  return { profiles: listAgentProfiles(), defaultId: 'default' };
+});
+
+app.put('/api/admin/agent/profiles', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const body = (req.body as any) ?? {};
+  try {
+    const profile = saveAgentProfile({
+      id: body.id,
+      name: body.name,
+      image: body.image,
+      acpCommand: body.acpCommand,
+      model: body.model,
+      mounts: body.mounts,
+      preinstall: body.preinstall,
+    });
+    for (const inst of listInstances()) {
+      if (inst.agentEnabled) await agentManager?.update(inst);
+    }
+    return { profile, profiles: listAgentProfiles() };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存档案失败' });
+  }
+});
+
+app.delete('/api/admin/agent/profiles/:id', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const id = String((req.params as any).id ?? '');
+  try {
+    deleteAgentProfile(id);
+    for (const inst of listInstances()) {
+      if (inst.agentEnabled) await agentManager?.update(inst);
+    }
+    return { ok: true, profiles: listAgentProfiles() };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '删除档案失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/profile', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const profileId = (req.body as any)?.profileId ?? null;
+  try {
+    const instance = setInstanceAgentProfile(inst.id, typeof profileId === 'string' ? profileId : null);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+// 智能体配置（仅管理员）：总开关、默认提示词、按会话的模式/关键词/模型/冷却。
+app.get('/api/admin/instances/:id/agent/config', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try {
+    return getInstanceAgentConfig(inst.id);
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '读取配置失败' });
+  }
+});
+
+app.get('/api/admin/instances/:id/agent/chats', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!inst.wxid) return reply.code(400).send({ error: '先绑定实例账号' });
+  const args = ['--limit', '200', '--account', inst.wxid];
+  const res = await msgdbQuery(inst, 'chats', args);
+  if (!res.ok) return reply.code(409).send({ error: res.error || 'chats_failed', message: res.message });
+  return {
+    chats: (res as any).chats ?? [],
+    config: getInstanceAgentConfig(inst.id),
+  };
+});
+
+app.get('/api/admin/instances/:id/agent/sessions', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled', message: '先配置 MCP_AUTH_TOKEN' });
+  return agentManager.status(inst.id);
+});
+
+app.post('/api/admin/instances/:id/agent/sessions/:chat/restart', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled' });
+  const chat = decodeURIComponent(String((req.params as any).chat ?? ''));
+  await agentManager.restartSession(inst.id, chat);
+  return { ok: true };
+});
+
+app.delete('/api/admin/instances/:id/agent/sessions/:chat/suggestion', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!agentManager) return reply.code(409).send({ error: 'agent_disabled' });
+  const chat = decodeURIComponent(String((req.params as any).chat ?? ''));
+  agentManager.clearSuggestion(inst.id, chat);
+  return { ok: true };
+});
+
+app.put('/api/admin/instances/:id/agent/enabled', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const enabled = (req.body as any)?.enabled === true;
+  if (enabled && accountGuard.status(inst.id).state === 'suspect') {
+    return reply.code(409).send({ error: 'account_suspect', message: '账号可疑，先确认账号再启用' });
+  }
+  try {
+    const instance = setInstanceAgentEnabled(inst.id, enabled);
+    const fresh = findInstance(inst.id);
+    if (fresh) {
+      if (enabled) await agentManager?.start(fresh);
+      else await agentManager?.stop(inst.id);
+    }
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/prompt', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const prompt = (req.body as any)?.prompt;
+  if (prompt !== null && typeof prompt !== 'string') return reply.code(400).send({ error: 'prompt 必须是字符串或 null' });
+  try {
+    const instance = setInstanceAgentPrompt(inst.id, prompt);
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return { instance };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+app.put('/api/admin/instances/:id/agent/chats/:username', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const username = decodeURIComponent(String((req.params as any).username ?? ''));
+  try {
+    const result = setInstanceAgentChat(inst.id, username, (req.body as any) ?? {});
+    const fresh = findInstance(inst.id);
+    if (fresh?.agentEnabled) await agentManager?.update(fresh);
+    return result;
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '保存失败' });
+  }
+});
+
+// 账号状态（仅管理员）：不探测，只看当前绑定和可疑标记。
+app.get('/api/admin/instances/:id/agent/account', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return {
+    wxid: inst.wxid ?? null,
+    guard: accountGuard.status(inst.id),
+    suspended: mcpRuntime?.agentSendSuspension?.(inst.id) ?? null,
+  };
+});
+
+// 人工确认账号（仅管理员）：重新探测并建立新水位，解除发送暂停。
+app.post('/api/admin/instances/:id/agent/account/confirm', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (!inst.wxid) return reply.code(400).send({ error: '实例还没有绑定账号' });
+  const probe = await msgdbAccounts(inst);
+  if (!probe.ok) return reply.code(409).send({ error: probe.error || 'probe_failed', message: probe.message });
+  const matched = (probe.data_accounts ?? []).filter((a) => a.wxid === inst.wxid);
+  if (matched.length !== 1) {
+    return reply.code(400).send({ error: matched.length ? 'account_ambiguous' : 'account_not_found' });
+  }
+  const guard = accountGuard.bind(inst.id, inst.wxid);
+  mcpRuntime?.resumeAgentSends?.(inst.id);
+  if (inst.agentEnabled) await agentManager?.update(inst);
+  return { guard, probe };
+});
+
 // 重置实例的设备 machine-id（仅管理员）：滚一个全新的唯一设备身份并重启实例。
 // 用于某微信账号被腾讯按"设备风险"标记、登录即被踢时，像"换台新设备"一样恢复。会触发重新扫码登录。
 app.post('/api/admin/instances/:id/regen-machine-id', async (req, reply) => {
@@ -769,6 +1061,7 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
+  await agentManager?.forget(id);
   controlHolders.delete(id);
   currentViewers.delete(id);
   supersededViewers.delete(id);
@@ -1092,7 +1385,7 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
 // 「查看者」（每次整页加载生成的 VIEWER_ID，随 ws 地址和输入请求带上）把被接管的页面挡在外面——否则它的 noVNC
 // 2 秒后自动重连，又把新页面踢掉，两边无限互踢。被接管的页面经控制权轮询得知后盖上「在这里继续使用」，点了才整页
 // 重载、换个新查看者抢回来，绝不自动抢。面板这层对旧实例镜像（Xvnc 还是 -AlwaysShared）同样生效：接管时直接断开旧连接。
-type Viewer = { id: string; userId: string; username: string; sockets: Set<Socket> };
+type Viewer = { id: string; userId: string; username: string; observer: boolean; sockets: Set<Socket> };
 type Superseded = { by: string; at: number };
 const currentViewers = new Map<string, Viewer>(); // 实例 id → 当前显示桌面的页面
 const supersededViewers = new Map<string, Map<string, Superseded>>(); // 实例 id → 被接管的页面 → 被谁、何时接管
@@ -1122,9 +1415,20 @@ function deviceLabel(ua: string | undefined): string {
 }
 
 // 新的桌面连接（已过鉴权）：换了页面就把之前那个页面记为「被接管」并断开它的连接；同一页面断线重连照常放行。
-function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket): void {
+function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket, observer: boolean): boolean {
   let cur = currentViewers.get(instId);
-  if (!cur || cur.id !== viewer) {
+  if (observer) {
+    // 观察者只读：不抢控制权，也不接管别人的页面。已有页面（不管是观察还是操作）就拒绝。
+    if (cur && cur.id !== viewer) return false;
+    if (!cur) {
+      cur = { id: viewer, userId: u.id, username: u.username, observer: true, sockets: new Set() };
+      currentViewers.set(instId, cur);
+      controlHolders.delete(instId);
+      appendInstanceLog(instId, `[vnc] ${u.username}（${device}）以观察模式打开桌面（只读，不阻塞工具）`);
+    } else {
+      cur.observer = true;
+    }
+  } else if (!cur || cur.id !== viewer) {
     if (cur) {
       let m = supersededViewers.get(instId);
       if (!m) supersededViewers.set(instId, (m = new Map()));
@@ -1133,14 +1437,21 @@ function attachViewer(instId: string, viewer: string, u: User, device: string, s
       for (const s of cur.sockets) s.destroy();
       appendInstanceLog(instId, `[vnc] ${u.username}（${device}）打开了桌面，接管了 ${cur.username} 的页面（同一实例同一时间只在一处显示）`);
     }
-    cur = { id: viewer, userId: u.id, username: u.username, sockets: new Set() };
+    cur = { id: viewer, userId: u.id, username: u.username, observer: false, sockets: new Set() };
     currentViewers.set(instId, cur);
     // 操作权跟着显示走：否则新页面要等旧页面的心跳过期（CONTROL_TTL）才能操作
+    controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
+  } else {
+    cur.observer = false;
     controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
   }
   const c = cur;
   c.sockets.add(socket);
-  socket.once('close', () => c.sockets.delete(socket));
+  socket.once('close', () => {
+    c.sockets.delete(socket);
+    if (c.observer && c.sockets.size === 0 && currentViewers.get(instId) === c) currentViewers.delete(instId);
+  });
+  return true;
 }
 
 // 输入类接口（/type、/key、/paste-text、/paste-image）同样受控制权约束：此前只在前端盖只读遮罩，只读的一方
@@ -1502,6 +1813,112 @@ app.post('/api/admin/instances/:id/volume/extract', async (req, reply) => {
   return { ok: true, job: job.id };
 });
 
+// ---------- 聊天记录读取（读侧，仅管理员）：口令 / 状态 / 同步 / 清除 ----------
+// 口令只在这里出现，永远不做成 MCP 工具入参（会进模型上下文与客户端日志）。
+function msgdbReply(reply: any, res: { ok: boolean; error?: string; [k: string]: unknown }) {
+  if (res.ok) return res;
+  const code = res.error === 'instance_stopped' || res.error === 'msgdb_tools_missing' ? 409 : 400;
+  return reply.code(code).send(res);
+}
+
+app.get('/api/admin/instances/:id/msgdb/status', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbStatus(inst));
+});
+
+app.post('/api/admin/instances/:id/msgdb/passphrase', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const { passphrase } = (req.body as any) ?? {};
+  if (typeof passphrase !== 'string') return reply.code(400).send({ error: '缺少 passphrase' });
+  return msgdbReply(reply, await msgdbSetPassphrase(inst, passphrase.trim()));
+});
+
+app.post('/api/admin/instances/:id/msgdb/sync', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbSync(inst));
+});
+
+app.post('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const state = await msgdbCaptureStart(inst);
+  return state.phase === 'failed' ? reply.code(409).send(state) : state;
+});
+
+app.get('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbCapturePoll(inst);
+});
+
+// 媒体下载（doc §15.3）：带签名 URL 直接可下（浏览器 <img> 用）；裸请求要求 MCP Bearer。
+// 句柄过期/被篡改一律 403，不区分原因（避免探测面）。
+app.get('/api/instances/:id/media', async (req, reply) => {
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const mediaId = String((req.query as any).id ?? '');
+  const payload = verifyMediaId(MCP_TOKEN, mediaId);
+  const bearerOk = MCP_TOKEN !== '' && req.headers.authorization === `Bearer ${MCP_TOKEN}`;
+  if (!payload && !bearerOk) return reply.code(401).send({ error: 'unauthorized' });
+
+  let chat: string;
+  let localId: number;
+  if (payload) {
+    chat = payload.chat;
+    localId = payload.local_id;
+  } else {
+    chat = String((req.query as any).chat ?? '');
+    localId = Number((req.query as any).local_id ?? 0);
+    if (!chat || !localId) return reply.code(400).send({ error: 'chat 与 local_id 必填，或提供有效签名 id' });
+  }
+
+  const meta = await msgdbMediaLocate(inst, chat, localId);
+  if (!meta.ok) {
+    return reply.code(meta.error === 'media_not_downloaded' || meta.error === 'media_not_found' ? 404 : 502).send(meta);
+  }
+  if (typeof meta.path !== 'string' || typeof meta.size !== 'number') {
+    return reply.code(502).send({ ok: false, error: 'media_bad_meta' });
+  }
+  const stream = await fileStreamFromContainer(inst, meta.path);
+  if (!stream) return reply.code(404).send({ ok: false, error: 'media_not_downloaded', message: '实例里取不到文件' });
+
+  // 签名句柄里带了原始坐标：转发时按签发时刻的内容重新签，链接继续可用
+  const fresh = payload ?? undefined;
+  reply.header('Content-Type', meta.mime || 'application/octet-stream');
+  reply.header('Content-Length', String(meta.size));
+  reply.header('Cache-Control', 'private, max-age=3600');
+  if (fresh) {
+    const renewed = signMediaId(MCP_TOKEN, {
+      chat: fresh.chat, local_id: fresh.local_id, file_md5: fresh.file_md5,
+      kind: fresh.kind, create_time: fresh.create_time,
+    });
+    if (renewed) reply.header('X-Media-Id', renewed);
+  }
+  return reply.send(stream);
+});
+
+app.delete('/api/admin/instances/:id/msgdb/capture', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbCaptureCancel(inst);
+});
+
+app.post('/api/admin/instances/:id/msgdb/forget', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return msgdbReply(reply, await msgdbForget(inst));
+});
+
 // 整卷备份：流式下载 /config 为 .tar.gz
 app.get('/api/admin/instances/:id/volume/backup', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
@@ -1731,8 +2148,9 @@ const proxy = httpProxy.createProxyServer({ changeOrigin: true, ws: true });
 // 控制权心跳只代表最近有键鼠操作，不能代表桌面是否仍在观看。Chrome 标签页进入后台后
 // 不再产生键鼠事件，但 VNC WebSocket 通常仍保持连接；soft watchdog 应把它视为活跃会话。
 const activeVncSockets = new Map<string, Set<Socket>>();
+const observerVncSockets = new Map<string, Set<Socket>>();
 
-function trackActiveVncSocket(instId: string, socket: Socket) {
+function trackActiveVncSocket(instId: string, socket: Socket, observer = false) {
   let sockets = activeVncSockets.get(instId);
   if (!sockets) {
     sockets = new Set<Socket>();
@@ -1740,16 +2158,33 @@ function trackActiveVncSocket(instId: string, socket: Socket) {
   }
   if (sockets.has(socket)) return;
   sockets.add(socket);
+  if (observer) {
+    let obs = observerVncSockets.get(instId);
+    if (!obs) {
+      obs = new Set<Socket>();
+      observerVncSockets.set(instId, obs);
+    }
+    obs.add(socket);
+  }
   socket.once('close', () => {
     const current = activeVncSockets.get(instId);
-    if (!current) return;
-    current.delete(socket);
-    if (current.size === 0) activeVncSockets.delete(instId);
+    if (current) {
+      current.delete(socket);
+      if (current.size === 0) activeVncSockets.delete(instId);
+    }
+    const obs = observerVncSockets.get(instId);
+    if (obs) {
+      obs.delete(socket);
+      if (obs.size === 0) observerVncSockets.delete(instId);
+    }
   });
 }
 
+// 工具只看「操作者」：纯观察的 VNC 连接不阻塞点击/发送。
 function activeVncViewerCount(instId: string): number {
-  return activeVncSockets.get(instId)?.size ?? 0;
+  const total = activeVncSockets.get(instId)?.size ?? 0;
+  const observers = observerVncSockets.get(instId)?.size ?? 0;
+  return Math.max(0, total - observers);
 }
 
 // ---------- 实例「卡死」识别 + 自愈（稳定性设计：已知单点） ----------
@@ -1870,7 +2305,7 @@ proxy.on('proxyReqWs', (proxyReq, req, socket) => {
     // 只盯 VNC 连接本身（/websockify）；音频桥等其它 ws 不计
     const isVnc = (req.url || '').startsWith('/websockify');
     proxyReq.on('upgrade', (_res: IncomingMessage, proxySocket: Socket) => {
-      trackActiveVncSocket(instId, req.socket as Socket);
+      trackActiveVncSocket(instId, req.socket as Socket, (req as any)._wocObserve === true);
       appendInstanceLog(instId, '[vnc] 上游已接受(101) · 桌面连接建立');
       // 客户端这侧一断，上游这侧跟着断。http-proxy 只在客户端「正常结束 / 出错」时才关上游，客户端套接字被
       // destroy（keepalive 判死、单连接接管时面板主动断开）时上游原样留着——实例里的 Xvnc 照旧当它在线：
@@ -1993,11 +2428,119 @@ const desktopHandler = (req: FastifyRequest, reply: FastifyReply) => {
 app.all('/desktop/:id', desktopHandler);
 app.all('/desktop/:id/*', desktopHandler);
 
+// ---------- 事件流（GET /api/events）：共用 MCP token，跟随读侧开关 MCP_ALLOW_DB_READ；关着返回 404 ----------
+const MCP_TOKEN = (process.env.MCP_AUTH_TOKEN ?? '').trim();
+const accountGuard = new AccountGuard();
+let agentManager: AgentManager | null = null;
+let mcpRuntime: ReturnType<typeof registerMcp> | null = null;
+const eventHub = registerEventStream(app, {
+  enabled: process.env.MCP_ALLOW_DB_READ === '1' && MCP_TOKEN !== '',
+  token: MCP_TOKEN,
+  allowedHosts: ALLOWED_HOSTS,
+  findInstance,
+  fetchMessages: msgdbWatch,
+  listChats: msgdbChatNames,
+  // 空 = 不限制实例；非空时越权返回 instance_forbidden
+  allowedInstances: (process.env.MCP_DB_INSTANCES ?? '').split(',').map((v) => v.trim()).filter(Boolean),
+  // 空 = 不限制会话；非空时只允许列出的会话，且禁用 chat=*
+  allowedChats: (process.env.WOC_EVENTS_CHATS ?? '').split(',').map((v) => v.trim()).filter(Boolean),
+  panelVersion: CURRENT_VERSION,
+  // 轮询间隔可调：默认 5 s；调大省 CPU，调小只影响「库变了之后多久推送」
+  pollIntervalMs: Number(process.env.WOC_EVENTS_POLL_MS || 5000),
+  // chat=* 会话名单刷新间隔：默认 60 s；调大减少实例内查询次数，调小更快发现新群
+  chatsRefreshMs: Number(process.env.WOC_EVENTS_CHATS_REFRESH_MS || 60000),
+});
+
+// ---------- MCP 端点（POST /mcp）：没设 MCP_AUTH_TOKEN 时不注册；写工具另需 MCP_ALLOW_WRITE=1（见 mcp.ts） ----------
+mcpRuntime = registerMcp(app, {
+  authToken: MCP_TOKEN || undefined,
+  mcpToken: MCP_TOKEN || undefined,
+  allowedHosts: ALLOWED_HOSTS,
+  panelVersion: CURRENT_VERSION,
+  dockerHealthy,
+  listInstances,
+  findInstance,
+  instanceRuntime,
+  instanceUptimeSec,
+  instanceMemoryMB,
+  instanceHttpHealthy,
+  wechatStatus,
+  instanceLogs,
+  readInstanceLog,
+  listInstanceFiles,
+  wechatWindowInfo,
+  captureInstanceScreenshot,
+  readClipboardImage,
+  readClipboardText,
+  listWechatVideos,
+  inspectWechatVideo,
+  clickInInstance,
+  scrollInInstance,
+  pasteDraftInInstance,
+  pasteDraftImageInInstance,
+  clearInputInInstance,
+  sendReturnInInstance,
+  probeFileInInstance,
+  uploadVideoToInstance: uploadToInstanceMedia,
+  withInputLock: withInstanceInputLock,
+  captureSessionFingerprint,
+  effectiveLimits: (inst) => effectiveLimits(inst),
+  activeVncViewerCount,
+  getControlLock: (id) => {
+    const h = controlHolders.get(id);
+    if (!h) return { active: false, holder: null, ageMs: null };
+    const ageMs = Date.now() - h.at;
+    if (ageMs > CONTROL_TTL) return { active: false, holder: null, ageMs: null };
+    return { active: true, holder: h.username, ageMs };
+  },
+  hasActiveSession: (id) => hasActiveSession(id),
+});
+
+agentManager = mcpRuntime?.agentSessions
+  ? new AgentManager(
+      mcpRuntime.agentSessions,
+      Date.now,
+      (line) => appendPanelLog('INFO', line),
+      new AgentStateStore(),
+      (instanceId, chats, onMessages, onError) =>
+        eventHub.registerConsumer({ instanceId, chats, onMessages, onError }),
+    )
+  : null;
+if (agentManager) await agentManager.cleanupOrphans();
+
+// 启动时给已有绑定建立水位；之后每 60 秒探测一次，发现换号就暂停发送。
+for (const inst of listInstances()) {
+  if (!inst.wxid) continue;
+  accountGuard.bind(inst.id, inst.wxid);
+  if (inst.agentEnabled) void agentManager?.start(inst);
+}
+const ACCOUNT_POLL_MS = Math.max(15_000, Number(process.env.WOC_AGENT_ACCOUNT_POLL_MS || 60_000));
+async function pollAgentAccounts(): Promise<void> {
+  for (const inst of listInstances()) {
+    if (!inst.wxid) continue;
+    const before = accountGuard.status(inst.id).state;
+    try {
+      const probe = await msgdbAccounts(inst);
+      if (!probe.ok) continue;
+      const status = accountGuard.observe(inst.id, probe);
+      if (status.state === 'suspect' && before !== 'suspect') {
+        mcpRuntime?.suspendAgentSends?.(inst.id, 'account_suspect');
+        void agentManager?.stop(inst.id);
+        appendPanelLog('WARN', `实例「${inst.name}」账号可疑：${status.reason}；已暂停发送，请人工确认`);
+      }
+    } catch {
+      // 实例停止/探测失败：下一轮再看
+    }
+  }
+}
+const accountPollTimer = setInterval(() => { void pollAgentAccounts(); }, ACCOUNT_POLL_MS);
+accountPollTimer.unref();
+
 // ---------- 静态 SPA + 前端路由回退 ----------
 await app.register(fstatic, { root: STATIC_DIR, wildcard: false, index: ['index.html'] });
 app.setNotFoundHandler((req, reply) => {
   const url = req.raw.url || '';
-  if (url.startsWith('/api') || url.startsWith('/desktop')) {
+  if (url.startsWith('/api') || url.startsWith('/desktop') || /^\/mcp(?:[/?]|$)/.test(url)) {
     return reply.code(404).send({ error: 'not found' });
   }
   return reply.sendFile('index.html');
@@ -2089,9 +2632,12 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   if (isVnc) {
     const q = new URL(parsed.rest, 'http://x');
     const v = q.searchParams.get('woc_viewer');
+    const observe = q.searchParams.get('woc_observe') === '1';
     q.searchParams.delete('woc_viewer');
+    q.searchParams.delete('woc_observe');
     parsed.rest = q.pathname + q.search;
     viewer = v && VIEWER_ID_RE.test(v) ? v : null;
+    (req as any)._wocObserve = observe;
     if (supersededBy(inst.id, viewer)) {
       if (!wsRejectThrottled(inst.id, 'superseded')) {
         appendInstanceLog(inst.id, '[vnc] 已被别处接管的页面在自动重连，已拒绝（该页面会提示「在这里继续使用」）');
@@ -2108,7 +2654,13 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   const ip = (req.socket && req.socket.remoteAddress) || '?';
   const uname = (u as any).username || '?';
   // 没带标识的（面板升级前打开、还没刷新的旧页面）每条连接当一个新页面：能接管，但挡不住它重连
-  if (isVnc) attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
+  if (isVnc) {
+    const observer = (req as any)._wocObserve === true;
+    if (!attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket, observer)) {
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+  }
   appendInstanceLog(inst.id, `[vnc] 连接尝试 user=${uname} ip=${ip}`);
   // 客户端侧 TCP keepalive（与上游侧成对，见 proxy.on('open')）：及时回收断网客户端留下的半开死连接
   try {

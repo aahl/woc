@@ -40,6 +40,21 @@ export function instanceAppType(i: Instance): AppType {
   return i.appType && APP_TYPES.includes(i.appType) ? i.appType : 'wechat';
 }
 
+export type AgentChatMode = 'off' | 'observe' | 'auto';
+
+// 单个会话的智能体配置（doc/agent.md §8）。只存和默认不同的字段。
+export interface AgentChatConfig {
+  mode: AgentChatMode;
+  keywords?: string[];
+  promptOverride?: string;
+  model?: string;
+  cooldownSec?: number;
+  /** 允许发送图片/视频；默认 false（只发文字） */
+  allowMedia?: boolean;
+  /** 每轮最多真正发几条；1 = 默认，0 = 不限 */
+  maxSendsPerTurn?: number;
+}
+
 export interface Instance {
   id: string; // 短 id，用于容器/卷命名
   name: string; // 显示名
@@ -58,6 +73,17 @@ export interface Instance {
   // hard：内存超此值时，无论是否有人在会话都重启（防止 OOM 拖垮宿主）。
   memSoftLimitMB?: number;
   memHardLimitMB?: number;
+  // 实例绑定的微信账号：不带目录后缀的 wxid（doc/agent.md §5.2）。
+  // 未启用智能体或还没绑定时为空。
+  wxid?: string;
+  // 智能体总开关；关闭时所有会话都不触发。
+  agentEnabled?: boolean;
+  // 使用哪个全局 agent 档案；空 = 默认档案（OpenCode）。
+  defaultProfileId?: string;
+  // 实例默认提示词；会话可以用 promptOverride 覆盖。
+  agentPrompt?: string;
+  // 按 username 的会话配置；不存在的会话默认 off。
+  agentChats?: Record<string, AgentChatConfig>;
   // 容器还没建成功时的原因（#129）：创建/重试创建失败时写入，建成后清除。有值时面板启动不再自动重试
   // （重试多半又要拉镜像，会把面板开始监听拖上好几分钟），卡片显示「创建失败」等管理员点重试。
   // 创建开始时先写一个「未完成」占位：面板在创建途中重启时，重启后能看出这次创建没完成，而不是一个无解释的「未创建」。
@@ -67,10 +93,32 @@ export interface Instance {
 }
 
 // 面板级全局设置（持久化进 accounts.json）。
+export interface AgentMount {
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  /** 空 = 用 WOC_AGENT_IMAGE / 内置镜像 */
+  image: string;
+  /** 空 = 用 WOC_AGENT_ACP_CMD / 内置命令 */
+  acpCommand: string;
+  /** 空 = 用 agent 自己的默认模型 */
+  model: string;
+  /** 宿主目录映射（默认只读）；只允许 admin 配 */
+  mounts: AgentMount[];
+  /** 预装命令（逐条 sh -lc）；空 = 不预装 */
+  preinstall: string[];
+}
+
 export interface Settings {
   // 实例桌面深色模式：由面板顶栏的主题开关统一控制（管理员）。true=实例内应用走深色。
   // 既作为新建/重启实例的初始明暗（经容器环境 WOC_DARK 下发），也用于对运行中实例实时切换。
   desktopDark?: boolean;
+  agentProfiles?: AgentProfile[];
 }
 
 interface Data {
@@ -264,6 +312,9 @@ export function publicInstance(i: Instance) {
     createdBy: i.createdBy,
     memSoftLimitMB: i.memSoftLimitMB,
     memHardLimitMB: i.memHardLimitMB,
+    wxid: i.wxid ?? null,
+    agentEnabled: i.agentEnabled === true,
+    defaultProfileId: i.defaultProfileId ?? null,
   };
 }
 
@@ -288,6 +339,243 @@ export function setInstanceMemLimits(
   if (s != null && h != null && s >= h) throw new Error('soft 阈值需小于 hard 阈值');
   inst.memSoftLimitMB = s;
   inst.memHardLimitMB = h;
+  persist();
+  return publicInstance(inst);
+}
+
+// 绑定/清除实例的微信账号（wxid，不带目录后缀）。
+// 只负责持久化；账号是否存在由调用方先用 msgdb accounts 探测确认。
+export function setInstanceWxid(id: string, wxid: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const v = (wxid ?? '').trim();
+  if (!v) {
+    delete inst.wxid;
+  } else {
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(v)) throw new Error('wxid 格式不合法');
+    inst.wxid = v;
+  }
+  persist();
+  return publicInstance(inst);
+}
+
+export function setInstanceAgentEnabled(id: string, enabled: boolean) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  if (enabled && !inst.wxid) throw new Error('先绑定实例账号再启用智能体');
+  if (enabled) inst.agentEnabled = true;
+  else delete inst.agentEnabled;
+  persist();
+  return publicInstance(inst);
+}
+
+export interface InstanceAgentConfig {
+  enabled: boolean;
+  wxid: string | null;
+  profileId: string | null;
+  prompt: string | null;
+  chats: Record<string, AgentChatConfig>;
+}
+
+export function getInstanceAgentConfig(id: string): InstanceAgentConfig {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  return {
+    enabled: inst.agentEnabled === true,
+    wxid: inst.wxid ?? null,
+    profileId: inst.defaultProfileId ?? null,
+    prompt: inst.agentPrompt ?? null,
+    chats: { ...(inst.agentChats ?? {}) },
+  };
+}
+
+export function setInstanceAgentPrompt(id: string, prompt: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const v = (prompt ?? '').trim();
+  if (!v) {
+    delete inst.agentPrompt;
+  } else {
+    if (v.length > 16 * 1024) throw new Error('提示词不能超过 16 KB');
+    inst.agentPrompt = v;
+  }
+  persist();
+  return publicInstance(inst);
+}
+
+export function setInstanceAgentChat(
+  id: string,
+  username: string,
+  patch: Partial<Omit<AgentChatConfig, 'mode'>> & { mode?: AgentChatMode },
+) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const user = (username ?? '').trim();
+  if (!user || user.length > 256 || /[\u0000-\u001f\u007f]/.test(user)) throw new Error('username 不合法');
+  const prev = inst.agentChats?.[user];
+  const mode = patch.mode ?? prev?.mode ?? 'off';
+  if (mode !== 'off' && mode !== 'observe' && mode !== 'auto') throw new Error('模式只能是 off / observe / auto');
+  const next: AgentChatConfig = { mode };
+
+  const keywords = patch.keywords ?? prev?.keywords;
+  if (keywords !== undefined) {
+    if (!Array.isArray(keywords) || keywords.length > 20) throw new Error('关键词最多 20 个');
+    const cleaned: string[] = [];
+    for (const raw of keywords) {
+      if (typeof raw !== 'string') throw new Error('关键词必须是字符串');
+      const word = raw.trim();
+      if (word.length < 2 || word.length > 32) throw new Error('关键词长度需为 2-32 个字符');
+      if (!cleaned.includes(word)) cleaned.push(word);
+    }
+    if (cleaned.length) next.keywords = cleaned;
+  }
+
+  const prompt = patch.promptOverride ?? prev?.promptOverride;
+  if (prompt !== undefined) {
+    const v = prompt.trim();
+    if (v.length > 16 * 1024) throw new Error('会话提示词不能超过 16 KB');
+    if (v) next.promptOverride = v;
+  }
+
+  const model = patch.model ?? prev?.model;
+  if (model !== undefined) {
+    const v = model.trim();
+    if (v.length > 128 || /[\u0000-\u001f\u007f]/.test(v)) throw new Error('模型名不合法');
+    if (v) next.model = v;
+  }
+
+  const cooldown = patch.cooldownSec ?? prev?.cooldownSec;
+  if (cooldown !== undefined) {
+    if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 3600) throw new Error('冷却需为 0-3600 秒');
+    if (cooldown) next.cooldownSec = cooldown;
+  }
+
+  const allowMedia = patch.allowMedia ?? prev?.allowMedia;
+  if (allowMedia === true) next.allowMedia = true;
+
+  const maxSends = patch.maxSendsPerTurn ?? prev?.maxSendsPerTurn;
+  if (maxSends !== undefined) {
+    if (!Number.isInteger(maxSends) || maxSends < 0 || maxSends > 10) throw new Error('每轮发送数需为 0-10（0 = 不限）');
+    if (maxSends !== 1) next.maxSendsPerTurn = maxSends;
+  }
+
+  const sparse = Object.keys(next).some((key) => key !== 'mode') || next.mode !== 'off';
+  if (!inst.agentChats) inst.agentChats = {};
+  if (sparse) inst.agentChats[user] = next;
+  else delete inst.agentChats[user];
+  if (inst.agentChats && Object.keys(inst.agentChats).length === 0) delete inst.agentChats;
+  persist();
+  return { instance: publicInstance(inst), chat: sparse ? next : null };
+}
+
+export const DEFAULT_AGENT_PROFILE: AgentProfile = {
+  id: 'default',
+  name: '默认（OpenCode）',
+  image: '',
+  acpCommand: '',
+  model: '',
+  mounts: [],
+  preinstall: [],
+};
+
+function ensureSettings(): Settings {
+  if (!data.settings) data.settings = {};
+  return data.settings;
+}
+
+export function listAgentProfiles(): AgentProfile[] {
+  return [DEFAULT_AGENT_PROFILE, ...(ensureSettings().agentProfiles ?? [])];
+}
+
+export function getAgentProfile(id?: string | null): AgentProfile {
+  if (!id || id === DEFAULT_AGENT_PROFILE.id) return DEFAULT_AGENT_PROFILE;
+  return listAgentProfiles().find((p) => p.id === id) ?? DEFAULT_AGENT_PROFILE;
+}
+
+export function normalizeMounts(raw: unknown): AgentMount[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 10) throw new Error('目录映射最多 10 条');
+  const seen = new Set<string>();
+  const out: AgentMount[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') throw new Error('目录映射格式不合法');
+    const hostPath = String((item as any).hostPath ?? '').trim();
+    const containerPath = String((item as any).containerPath ?? '').trim();
+    const readOnly = (item as any).readOnly !== false;
+    if (!hostPath.startsWith('/') || hostPath.includes(':') || hostPath.split('/').includes('..')) throw new Error('宿主路径必须是绝对路径且不能包含冒号');
+    if (!containerPath.startsWith('/') || containerPath.includes(':') || containerPath.split('/').includes('..')) throw new Error('容器路径必须是绝对路径且不能包含冒号');
+    if (containerPath === '/' || containerPath === '/home/agent' || containerPath === '/tmp') throw new Error('容器路径不能覆盖根目录、家目录或 /tmp');
+    if (['/', '/proc', '/sys', '/dev', '/boot', '/run', '/var/lib/docker'].some((p) => hostPath === p || hostPath.startsWith(`${p}/`))) {
+      throw new Error('宿主路径在禁止列表里');
+    }
+    if (hostPath.endsWith('docker.sock')) throw new Error('不能挂载 docker.sock');
+    if (seen.has(containerPath)) throw new Error('容器路径重复');
+    seen.add(containerPath);
+    out.push({ hostPath, containerPath, readOnly });
+  }
+  return out;
+}
+
+export function normalizePreinstall(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 20) throw new Error('预装命令最多 20 条');
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new Error('预装命令必须是字符串');
+    const line = item.trim();
+    if (!line) continue;
+    if (line.length > 500 || line.includes('\u0000')) throw new Error('预装命令不合法');
+    out.push(line);
+  }
+  return out;
+}
+
+export function saveAgentProfile(input: { id?: string; name?: string; image?: string; acpCommand?: string; model?: string; mounts?: unknown; preinstall?: unknown }): AgentProfile {
+  const name = (input.name ?? '').trim();
+  if (!name || name.length > 40) throw new Error('档案名称需为 1-40 个字符');
+  const image = (input.image ?? '').trim();
+  const acpCommand = (input.acpCommand ?? '').trim();
+  const model = (input.model ?? '').trim();
+  if (image.length > 200 || /[\u0000-\u001f\u007f]/.test(image)) throw new Error('镜像名不合法');
+  if (acpCommand.length > 500 || /[\u0000-\u001f\u007f]/.test(acpCommand)) throw new Error('启动命令不合法');
+  if (model.length > 128 || /[\u0000-\u001f\u007f]/.test(model)) throw new Error('模型名不合法');
+
+  const settings = ensureSettings();
+  const list = settings.agentProfiles ?? [];
+  let id = (input.id ?? '').trim();
+  if (id === DEFAULT_AGENT_PROFILE.id) throw new Error('默认档案不能修改');
+  if (id && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) throw new Error('档案 id 不合法');
+  if (!id) {
+    do id = `p_${randomUUID().slice(0, 8)}`; while (list.some((p) => p.id === id));
+  }
+  const profile: AgentProfile = { id, name, image, acpCommand, model, mounts: normalizeMounts(input.mounts), preinstall: normalizePreinstall(input.preinstall) };
+  const index = list.findIndex((p) => p.id === id);
+  if (index >= 0) list[index] = profile; else list.push(profile);
+  settings.agentProfiles = list;
+  persist();
+  return profile;
+}
+
+export function deleteAgentProfile(id: string): void {
+  if (id === DEFAULT_AGENT_PROFILE.id) throw new Error('默认档案不能删除');
+  const settings = ensureSettings();
+  const list = settings.agentProfiles ?? [];
+  const next = list.filter((p) => p.id !== id);
+  if (next.length === list.length) throw new Error('档案不存在');
+  settings.agentProfiles = next;
+  for (const inst of data.instances) if (inst.defaultProfileId === id) delete inst.defaultProfileId;
+  persist();
+}
+
+export function setInstanceAgentProfile(id: string, profileId: string | null) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  const value = (profileId ?? '').trim();
+  if (!value) delete inst.defaultProfileId;
+  else {
+    if (!listAgentProfiles().some((p) => p.id === value)) throw new Error('档案不存在');
+    inst.defaultProfileId = value;
+  }
   persist();
   return publicInstance(inst);
 }

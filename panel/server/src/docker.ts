@@ -85,6 +85,10 @@ const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
 // #134：宿主内核禁用 IPv6（ipv6.disable=1）时，实例 nginx 默认配置里的 `listen [::]` 绑定失败，整个 nginx 起不来，
 // 远程桌面随之全挂，用户只能进容器手动 sed。同一内核下所有容器看到的 /proc/net/if_inet6 一致：内核禁用 IPv6 时
 // 该文件不存在（普通 Docker 网络只是在容器内关 IPv6，文件仍在、[::] 仍可绑定，不受影响）。也可用 WOC_DISABLE_IPV6 强制。
+// 实例启动分辨率：WOC_VNC_RESOLUTION=1836x884 之类；留空/非法则沿用 base 镜像的 1024x768。
+const VNC_RESOLUTION = /^\d{3,4}x\d{3,4}$/.test((process.env.WOC_VNC_RESOLUTION || '').trim())
+  ? (process.env.WOC_VNC_RESOLUTION || '').trim()
+  : '';
 const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || !existsSync('/proc/net/if_inet6');
 
 // 可选：给每个实例容器设内存上限（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
@@ -192,6 +196,32 @@ export async function inspectSelf(): Promise<any | null> {
     }
   }
   return null;
+}
+
+// 智能体专用网络：agent 容器只接这个网，面板以 woc-panel 别名接进来。
+// 幂等：网络已存在就复用；面板已经在里面就跳过 connect。
+export async function ensureAgentNetwork(): Promise<string> {
+  const name = (process.env.WOC_AGENT_NETWORK || 'woc-agents').trim() || 'woc-agents';
+  try {
+    await docker.getNetwork(name).inspect();
+  } catch {
+    await docker.createNetwork({ Name: name, Driver: 'bridge', Labels: { 'woc.agent.network': '1' } });
+  }
+  const self = await inspectSelf();
+  if (self?.Id) {
+    const net = docker.getNetwork(name);
+    try {
+      const info = await net.inspect();
+      const connected = Object.values(info.Containers || {}).some((c: any) => c?.Name === self.Name);
+      if (!connected) {
+        await net.connect({ Container: self.Id, EndpointConfig: { Aliases: ['woc-panel'] } });
+      }
+    } catch (e: any) {
+      // 并发启动时可能已被别的请求接上；其它错误照常抛出
+      if (!/already exists|already connected/i.test(String(e?.message || e))) throw e;
+    }
+  }
+  return name;
 }
 
 // 面板所在的网络（去掉 none/host），按名字排序。
@@ -507,6 +537,7 @@ function envList(inst: Instance): string[] {
   if (getDesktopDark()) env.push('WOC_DARK=1');
   // baseimage 的 init-nginx 只看 DISABLE_IPV6 是否已设置，设了就删掉 `listen [::]`（每次启动重新生成配置，故须常驻于容器环境）
   if (NO_IPV6) env.push('DISABLE_IPV6=1');
+  if (VNC_RESOLUTION) env.push(`WOC_VNC_RESOLUTION=${VNC_RESOLUTION}`);
   return env;
 }
 
@@ -2036,6 +2067,19 @@ export async function uploadToInstance(inst: Instance, name: string, size: numbe
   await putFileStream(inst, TRANSFER_DIR, name, size, body);
 }
 
+// 视频导入的暂存目录：按 token 分子目录，避免和用户的中转文件混在一起。
+export const MEDIA_DIR = '/config/.woc-mcp';
+export async function uploadToInstanceMedia(
+  inst: Instance,
+  subdir: string,
+  name: string,
+  size: number,
+  body: AsyncIterable<Buffer>,
+): Promise<void> {
+  if (!/^[a-f0-9]{16,64}$/.test(subdir)) throw new Error('媒体子目录不合法');
+  await putFileStream(inst, `${MEDIA_DIR}/${subdir}`, name, size, body);
+}
+
 export interface TransferFile {
   name: string;
   size: number;
@@ -2400,10 +2444,17 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
 }
 
 // allowLargePng 只约束旧路径（xclip）：agent 各请求独立应答、分段传输不收完就放弃，大 PNG 不会把剪贴板卡死，任何实例都放行。
-export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
+interface GuardedImagePaste {
+  beforePaste: () => void;
+  script: string;
+  args: string[];
+}
+
+export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false, guard?: GuardedImagePaste): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
-  if (await viaAgent(inst, 'paste-image', { mime }, { payload: content, timeoutMs: 20_000 })) return;
+  // 带 guard（微信草稿图片发送）时必须走旧路径：guard 要在粘贴前确认仍是微信窗口、没有人在操作桌面
+  if (!guard && await viaAgent(inst, 'paste-image', { mime }, { payload: content, timeoutMs: 20_000 })) return;
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
   const name = `woc-paste-${Date.now()}.${ext}`;
   await withClipLock(inst.id, async () => {
@@ -2432,9 +2483,16 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
       '  fi',
       '  sleep 0.05',
       'done',
-      xdoKey('ctrl+v'),
+      ...(guard ? [] : [xdoKey('ctrl+v')]),
     ].join('\n');
-    await execCapture(inst, ['bash', '-c', cmd]);
+    if (guard) {
+      await execCapture(inst, ['timeout', '-k', '1', '12', 'bash', '-c', cmd]);
+      guard.beforePaste();
+      await execCapture(inst, ['timeout', '-k', '1', '5', 'bash', '-c',
+        [...X_PRELUDE, guard.script, xdoKey('ctrl+v')].join('\n'), ...guard.args]);
+    } else {
+      await execCapture(inst, ['bash', '-c', cmd]);
+    }
   });
 }
 
@@ -2461,6 +2519,64 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
     if (content.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
     if (content.length < 8 || !content.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
     return content;
+  });
+}
+
+// 截断 UTF-8 字节串到 maxBytes 以内，确保不在多字节字符中间切断。
+export const CLIPBOARD_TEXT_MAX_BYTES = 64 * 1024;
+export interface ClipboardTextResult {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+  maxBytes: number;
+}
+
+export function truncateUtf8Buffer(buf: Buffer, maxBytes: number): { text: string; bytes: number; truncated: boolean } {
+  if (buf.length <= maxBytes) {
+    return { text: buf.toString('utf8'), bytes: buf.length, truncated: false };
+  }
+  let end = maxBytes;
+  // 若切点落在 UTF-8 续字节（10xxxxxx）或多字节起始字节中间，回退到该字符之前。
+  let lead = end - 1;
+  while (lead >= 0 && end - lead <= 4 && (buf[lead] & 0xc0) === 0x80) {
+    lead--;
+  }
+  if (lead >= 0 && end - lead <= 4) {
+    const b = buf[lead];
+    let seqLen = 1;
+    if ((b & 0xe0) === 0xc0) seqLen = 2;
+    else if ((b & 0xf0) === 0xe0) seqLen = 3;
+    else if ((b & 0xf8) === 0xf0) seqLen = 4;
+    if (lead + seqLen > end) {
+      end = lead;
+    }
+  }
+  const sliced = buf.subarray(0, end);
+  return { text: sliced.toString('utf8'), bytes: sliced.length, truncated: true };
+}
+
+// 读取运行中实例 X11 剪贴板里的纯文本（只读、不按键、最多 64 KiB，超长在 UTF-8 边界截断）。
+// 打字借用的剪贴板若还没归还，先归还再读，避免读到刚打的字。
+export async function readClipboardText(inst: Instance): Promise<ClipboardTextResult> {
+  return withClipLock(inst.id, async () => {
+    if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
+    const cmd = [
+      ...X_PRELUDE,
+      'targets="$(timeout 1 xclip -o -selection clipboard -t TARGETS 2>/dev/null || true)"',
+      'target=""',
+      'for t in UTF8_STRING "text/plain;charset=utf-8" text/plain STRING; do',
+      '  if printf "%s\\n" "$targets" | grep -qxF "$t"; then target="$t"; break; fi',
+      'done',
+      '[ -n "$target" ] || { echo "应用剪贴板里没有文本：请先在应用里复制文字" >&2; exit 3; }',
+      `timeout 5 xclip -o -selection clipboard -t "$target" 2>/dev/null | head -c ${CLIPBOARD_TEXT_MAX_BYTES + 1} | base64 | tr -d '\\n'`,
+    ].join('\n');
+    const b64 = (await execCapture(inst, ['bash', '-c', cmd])).trim();
+    const raw = Buffer.from(b64, 'base64');
+    if (raw.length === 0) {
+      throw new Error('应用剪贴板里没有文本：请先在应用里复制文字');
+    }
+    const { text, bytes, truncated } = truncateUtf8Buffer(raw, CLIPBOARD_TEXT_MAX_BYTES);
+    return { text, bytes, truncated, maxBytes: CLIPBOARD_TEXT_MAX_BYTES };
   });
 }
 
@@ -3083,3 +3199,17 @@ export function instanceTarget(inst: Instance): string {
 }
 
 export { WECHAT_IMAGE };
+
+// mcp-desktop.ts（MCP 端点用的实例桌面原语）复用的内部件：Docker 客户端、exec 创建、打字时剪贴板的借用与归还。
+export {
+  docker as dockerClient,
+  execCreate,
+  XDO_RELEASE_MODS,
+  xdoKey,
+  X_PRELUDE,
+  CLIP_DIR,
+  CLIP_SAVE,
+  withClipLock,
+  cancelClipRestore,
+  scheduleClipRestore,
+};

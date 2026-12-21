@@ -1,3 +1,18 @@
+// 面板启动时下发的客户端配置（公开、无敏感信息）。目前只有 KasmVNC 的 resize 模式：
+// remote = 跟随浏览器改远端分辨率（历史行为）；scale = 只缩放显示、不改远端；off = 不缩放也不改。
+export type VncResizeMode = 'remote' | 'scale' | 'off';
+export const clientConfig: { vncResize: VncResizeMode } = { vncResize: 'remote' };
+export async function loadClientConfig(): Promise<void> {
+  try {
+    const c = await req<{ vncResize?: string }>('/api/client-config');
+    if (c.vncResize === 'remote' || c.vncResize === 'scale' || c.vncResize === 'off') {
+      clientConfig.vncResize = c.vncResize;
+    }
+  } catch {
+    /* 保持默认 remote */
+  }
+}
+
 export interface PanelUser {
   id: string;
   username: string;
@@ -46,6 +61,81 @@ export const APP_PROFILES: Record<AppType, AppProfile> = {
   custom: { label: '自定义应用', needsInstall: true, enterHint: '', updateLabel: '更新' },
 };
 export const appProfile = (t?: AppType): AppProfile => APP_PROFILES[t ?? 'wechat'] ?? APP_PROFILES.wechat;
+export type AgentChatMode = 'off' | 'observe' | 'auto';
+export interface AgentChatConfig {
+  mode: AgentChatMode;
+  keywords?: string[];
+  promptOverride?: string;
+  model?: string;
+  cooldownSec?: number;
+  allowMedia?: boolean;
+  maxSendsPerTurn?: number;
+}
+export interface AgentChatItem {
+  chat: string;
+  name: string;
+  is_group: boolean;
+  unread_count?: number;
+  summary?: string;
+}
+export interface InstanceAgentConfig {
+  enabled: boolean;
+  wxid: string | null;
+  profileId: string | null;
+  prompt: string | null;
+  chats: Record<string, AgentChatConfig>;
+}
+export interface AgentMount {
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}
+export interface AgentProfile {
+  id: string;
+  name: string;
+  image: string;
+  acpCommand: string;
+  model: string;
+  mounts: AgentMount[];
+  preinstall: string[];
+}
+export interface AgentAccountItem {
+  account: string;
+  wxid: string;
+  newest_db_mtime: number;
+  db_bytes: number;
+  login: boolean;
+}
+export interface AgentGuardStatus {
+  state: 'unbound' | 'ok' | 'suspect';
+  wxid: string | null;
+  reason: string | null;
+  since: number | null;
+}
+export interface AgentAccountsResult {
+  probe: { ok: boolean; data_accounts?: AgentAccountItem[]; login_accounts?: { wxid: string }[]; needs_choice?: boolean };
+  guard: AgentGuardStatus;
+}
+export interface AgentAccountStatus {
+  wxid: string | null;
+  guard: AgentGuardStatus;
+  suspended: string | null;
+}
+export interface AgentRuntimeStatus {
+  running: boolean;
+  last_poll_at: number | null;
+  last_error: string | null;
+  sessions: Array<{
+    chat: string;
+    mode: 'observe' | 'auto';
+    session_id: string | null;
+    turns: number;
+    started_at: number;
+    last_used_at: number;
+    suggestion: { text: string; at: number } | null;
+    error: string | null;
+  }>;
+}
 export interface PanelInstance {
   id: string;
   name: string;
@@ -55,6 +145,8 @@ export interface PanelInstance {
   createdBy: string;
   memSoftLimitMB?: number;
   memHardLimitMB?: number;
+  wxid?: string | null; // 实例绑定的微信账号（不带目录后缀）
+  agentEnabled?: boolean; // 智能体总开关
 }
 export interface MemLimits {
   soft: number | null;
@@ -282,6 +374,38 @@ function pasteError(message: string, extra: Partial<PasteError>): PasteError {
   return Object.assign(new Error(message), extra);
 }
 
+export interface MsgdbDbStatus {
+  account: string;
+  db: string;
+  size: number;
+  wal_size: number;
+  cached: boolean;
+  pages?: number | null;
+  decrypted_at?: number | null;
+}
+
+export interface CaptureState {
+  phase: 'idle' | 'waiting_login' | 'hit' | 'validating' | 'done' | 'failed';
+  started_at?: number;
+  error?: string;
+  message?: string;
+}
+
+export interface MsgdbStatus {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  root?: string;
+  passphrase?: boolean;
+  accounts?: string[];
+  dbs?: MsgdbDbStatus[];
+  cache_bytes?: number;
+  lock?: boolean;
+  synced?: string[];
+  skipped?: string[];
+  errors?: { db: string; error: string; message?: string }[];
+}
+
 export const api = {
   me: () => req<{ user: PanelUser }>('/api/auth/me'),
   login: (username: string, password: string) =>
@@ -383,6 +507,69 @@ export const api = {
   upgradeAllInstances: () =>
     req<{ ok: boolean; started: boolean }>('/api/admin/instances/upgrade-all', { method: 'POST' }),
   instanceLogsUrl: (id: string) => `/api/admin/instances/${id}/logs`,
+
+  // 读侧（聊天记录读取）：口令 / 状态 / 同步 / 清除。仅管理员。
+  msgdbStatus: (id: string) => req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/status`),
+  msgdbSetPassphrase: (id: string, passphrase: string) =>
+    req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/passphrase`, {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    }),
+  msgdbSync: (id: string) => req<MsgdbStatus>(`/api/admin/instances/${id}/msgdb/sync`, { method: 'POST' }),
+  msgdbForget: (id: string) => req<{ ok: boolean }>(`/api/admin/instances/${id}/msgdb/forget`, { method: 'POST' }),
+  msgdbCaptureStart: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'POST' }),
+  msgdbCapturePoll: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`),
+  msgdbCaptureCancel: (id: string) => req<CaptureState>(`/api/admin/instances/${id}/msgdb/capture`, { method: 'DELETE' }),
+
+  // ACP 智能体：账号探测/绑定、总开关、按会话配置、运行状态。仅管理员。
+  agentAccounts: (id: string) =>
+    req<AgentAccountsResult>(`/api/admin/instances/${id}/agent/accounts`),
+  agentAccountStatus: (id: string) =>
+    req<AgentAccountStatus>(`/api/admin/instances/${id}/agent/account`),
+  agentBindAccount: (id: string, wxid: string | null) =>
+    req<{ instance: PanelInstance; guard?: AgentGuardStatus }>(`/api/admin/instances/${id}/agent/account`, {
+      method: 'PUT',
+      body: JSON.stringify({ wxid }),
+    }),
+  agentConfirmAccount: (id: string) =>
+    req<{ guard: AgentGuardStatus }>(`/api/admin/instances/${id}/agent/account/confirm`, { method: 'POST' }),
+  agentConfig: (id: string) => req<InstanceAgentConfig>(`/api/admin/instances/${id}/agent/config`),
+  agentChats: (id: string) =>
+    req<{ chats: AgentChatItem[]; config: InstanceAgentConfig }>(`/api/admin/instances/${id}/agent/chats`),
+  agentSetEnabled: (id: string, enabled: boolean) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/enabled`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
+  agentSetPrompt: (id: string, prompt: string | null) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/prompt`, {
+      method: 'PUT',
+      body: JSON.stringify({ prompt }),
+    }),
+  agentSetChat: (id: string, username: string, patch: Partial<AgentChatConfig>) =>
+    req<{ chat: AgentChatConfig | null }>(`/api/admin/instances/${id}/agent/chats/${encodeURIComponent(username)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  agentSessions: (id: string) => req<AgentRuntimeStatus>(`/api/admin/instances/${id}/agent/sessions`),
+  agentProfiles: () => req<{ profiles: AgentProfile[]; defaultId: string }>('/api/admin/agent/profiles'),
+  agentSaveProfile: (p: Partial<AgentProfile> & { name: string }) =>
+    req<{ profile: AgentProfile; profiles: AgentProfile[] }>('/api/admin/agent/profiles', {
+      method: 'PUT',
+      body: JSON.stringify(p),
+    }),
+  agentDeleteProfile: (id: string) =>
+    req<{ profiles: AgentProfile[] }>(`/api/admin/agent/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  agentSetProfile: (id: string, profileId: string | null) =>
+    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/agent/profile`, {
+      method: 'PUT',
+      body: JSON.stringify({ profileId }),
+    }),
+  agentRestartSession: (id: string, chat: string) =>
+    req<{ ok: boolean }>(`/api/admin/instances/${id}/agent/sessions/${encodeURIComponent(chat)}/restart`, { method: 'POST' }),
+  agentClearSuggestion: (id: string, chat: string) =>
+    req<{ ok: boolean }>(`/api/admin/instances/${id}/agent/sessions/${encodeURIComponent(chat)}/suggestion`, { method: 'DELETE' }),
+
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
   diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,
   panelLogUrl: (range: string) => `/api/admin/panel-log?range=${encodeURIComponent(range)}`,

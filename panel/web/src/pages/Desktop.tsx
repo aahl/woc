@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api, appProfile, fmtUploadSize, provisionProgressText, VIEWER_ID, type Superseded } from '../api';
+import { api, appProfile, clientConfig, fmtUploadSize, provisionProgressText, VIEWER_ID, type Superseded } from '../api';
 import { browserImageCodec, fitPasteImage, pasteImageWithFallback } from '../pasteImage';
 import { useUI } from '../ui';
 import { useAuth } from '../auth';
@@ -11,9 +11,11 @@ import { RowMenu, type RowMenuItem } from '../parts';
 
 // KasmVNC noVNC 页面；反代按实例隔离：/desktop/<id>/* → 对应容器，注入凭据。
 // ws 地址带上本页的查看者标识（noVNC 先解码 path 再拼进地址），面板据此做「同一实例只在一处显示」，转发前会去掉。
-function desktopUrl(id: string) {
+function desktopUrl(id: string, observe = false) {
+  const observeQs = observe ? '%26woc_observe%3D1' : '';
   return (
-    `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
+    `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}${observeQs}&resize=${clientConfig.vncResize}` +
+    (observe ? '&view_only=1' : '') +
     '&reconnect=true&reconnect_delay=2000&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
   );
 }
@@ -542,6 +544,7 @@ const MenuIcon = (
 
 export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { id } = useParams<{ id: string }>();
+  const observing = new URLSearchParams(window.location.search).get('observe') === '1';
   const nav = useNavigate();
   const { user } = useAuth();
   const { toast, confirm } = useUI();
@@ -827,7 +830,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   // 续约控制权，节流 2.5s。桌面画面里的真实操作、底部输入条里打字都算（输入条不经过画面，此前不续约，
   // 连着打一会儿字控制权就被别人拿走）。空闲不操作则超时自动释放。
   const beat = useCallback(async () => {
-    if (!id) return;
+    if (!id || observing) return;
     const now = Date.now();
     if (now - lastBeat.current < 2500) return;
     lastBeat.current = now;
@@ -838,7 +841,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       /* ignore */
     }
   }, [id]);
-  const readOnly = !!superseded || (!!control && !control.free && !control.mine); // 别人在操作 / 已被别处接管：只读
+  const readOnly = observing || !!superseded || (!!control && !control.free && !control.mine); // 观察模式 / 别人在操作 / 已被别处接管：只读
 
   // 用户在 VNC 内真实操作（鼠标/键盘/滚轮）时续约控制权（同源 iframe 可监听）。
   // 只读用户的操作已被遮罩拦截/失焦，不会误续约。
@@ -1486,6 +1489,11 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     }
   };
 
+  // 观察模式切回可操作：整页重载去掉 observe=1，让 noVNC 重新建一条带控制权的连接。
+  const takeOver = () => {
+    window.location.href = `/i/${id}`;
+  };
+
   const start = async () => {
     setStarting(true);
     try {
@@ -1704,13 +1712,15 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
           <iframe
             ref={frameRef}
             className="iv-frame"
-            src={superseded ? 'about:blank' : desktopUrl(id)}
+            src={superseded ? 'about:blank' : desktopUrl(id, observing)}
             title={`${appLabel} · 实例桌面`}
+            tabIndex={observing ? -1 : undefined}
             allow="clipboard-read; clipboard-write; microphone; camera; autoplay"
             onLoad={() => {
               setFrameLoaded(true);
               setFrameGen((g) => g + 1); // iframe 页内换文档时也要重挂监听（见 frameGen 定义处）
               if (superseded) return;
+              if (observing) { try { (document.activeElement as HTMLElement | null)?.blur(); } catch { /* ignore */ } }
               if (id) api.clientLog(id, 'iframe 已加载（noVNC 页面就绪，开始连 VNC）');
               setTimeout(() => {
                 focusFrame(); // 加载完把键盘焦点交给 VNC
@@ -1793,10 +1803,20 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             </div>
           )}
 
-          {!superseded && control && !control.free && !control.mine && (
+          {observing && !superseded && (
+            <>
+              <div className="iv-observe">
+                <span>观察模式 · 只读，不影响智能体操作</span>
+                <button type="button" className="iv-observe-takeover" onClick={takeOver}>立即接管</button>
+              </div>
+              <div className="iv-observe-shield" aria-hidden="true" />
+            </>
+          )}
+
+          {!superseded && !observing && control && !control.free && !control.mine && (
             <div className="iv-lock">
               <div className="iv-lock-card">
-                <div className="iv-lock-title">「{control.holder}」正在操作</div>
+                <div className="iv-lock-title">「{control.holder ?? '其他用户'}」正在操作</div>
                 <div className="iv-lock-sub">为避免多端互相干扰，你当前为只读模式。</div>
                 <button className="btn btn-primary iv-notice-btn" onClick={takeControl}>
                   申请控制
@@ -2001,8 +2021,10 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   placeholder={
                     superseded
                       ? '这个实例已在别处打开；要在这里用，请点桌面上的「在这里继续使用」'
+                      : observing
+                      ? '观察模式：只读；点顶部「立即接管」后操作'
                       : readOnly
-                      ? `「${control?.holder}」正在操作，你当前为只读；要操作请点桌面上的「申请控制」`
+                      ? `「${control?.holder ?? '其他用户'}」正在操作，你当前为只读；要操作请点桌面上的「申请控制」`
                       : narrow
                         ? autoEnter
                           ? '中文输入，回车发送'

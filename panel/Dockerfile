@@ -25,6 +25,12 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev
+# capture 的 helper 用面板镜像启动（实例镜像不带 gdb、不加 SYS_PTRACE）。gdb 只在授权时用一次。
+ARG DEBIAN_MIRROR=http://deb.debian.org
+RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list* 2>/dev/null || true; \
+    apt-get -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update \
+ && apt-get install -y --no-install-recommends gdb \
+ && rm -rf /var/lib/apt/lists/*
 COPY server/ ./
 COPY --from=web /web/dist ./web-dist
 # 面板在实例里第一次需要时把它拷进容器 /tmp 并经 docker exec 拉起（见 server/src/agent.ts）

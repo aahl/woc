@@ -54,8 +54,26 @@ services:
       # DNS-rebinding 防护：套 HTTPS 反代部署时把对外域名加进 .env（详见 .env.example）。
       # 默认仅放行 loopback + RFC1918 私网，直连 NAS / 局域网无需改动。
       - PANEL_ALLOWED_HOSTS=${PANEL_ALLOWED_HOSTS:-}
+      # 媒体下载 URL 的对外 origin（如 https://woc.example.com）。反代/隧道把 Host 改写成内部地址时必填，
+      # 否则 woc_get_media 返回的绝对 URL 会是内部地址、外部客户端下不到。
+      - WOC_PUBLIC_URL=${WOC_PUBLIC_URL:-}
+      # 桌面显示：resize 模式（remote/scale/off）与新实例的启动分辨率（如 1836x884）
+      - WOC_VNC_RESIZE=${WOC_VNC_RESIZE:-}
+      - WOC_VNC_RESOLUTION=${WOC_VNC_RESOLUTION:-}
       # 反代不在本机（比如路由器、另一台机器上的 nginx）时，把它的地址填进来，登录限速才按真实来源计数（见 .env.example）
       - WOC_TRUSTED_PROXIES=${WOC_TRUSTED_PROXIES:-}
+      # 设 MCP_ALLOW_WRITE=1 开放写工具；数据库读权限和 OCR 就绪时也允许自动发微信。见 doc/MCP.md。
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_ALLOW_WRITE=${MCP_ALLOW_WRITE:-0}
+      - MCP_CHAT_OCR_URL=${MCP_CHAT_OCR_URL:-}
+      - MCP_VIDEO_PATH_ROOTS=${MCP_VIDEO_PATH_ROOTS:-}
+      - MCP_MEDIA_URL_ALLOW_PRIVATE=${MCP_MEDIA_URL_ALLOW_PRIVATE:-0}
+      # 读侧（本地库解密的会话/消息/媒体/事件流）：另见 doc/MCP.md
+      - MCP_ALLOW_DB_READ=${MCP_ALLOW_DB_READ:-0}
+      - MCP_DB_INSTANCES=${MCP_DB_INSTANCES:-}
+      - WOC_EVENTS_CHATS=${WOC_EVENTS_CHATS:-}
+      - WOC_EVENTS_POLL_MS=${WOC_EVENTS_POLL_MS:-}
+      - MCP_EDITOR_MAX_DIFF_PIXELS=${MCP_EDITOR_MAX_DIFF_PIXELS:-}
 
     volumes:
       # 面板账号数据（用户、实例元信息、密码哈希）
@@ -79,3 +97,13 @@ services:
         max-file: "2"
 
     restart: unless-stopped
+
+  ocr:
+    profiles: [ocr]
+    build: ./panel/ocr
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

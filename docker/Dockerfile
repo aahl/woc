@@ -23,20 +23,21 @@ ARG CHROMIUM_VERSION=154.0.8037.57-1~deb12u1
 # 的源（deb-src 源码索引、backports、docker、nodesource），内存峰值在模拟环境里爆掉。
 # 对策：构建期把 apt 源精简到只剩「debian main/updates/security（仅二进制）+ chromium 锚定快照」，
 # 装完再原样恢复；合并为单次 update+install；Languages=none 跳翻译、Retries 抗抖动。三管齐下从根上消除 OOM。
+ARG DEBIAN_MIRROR=http://deb.debian.org
 RUN set -eux; \
     mkdir -p /woc-apt-bak; \
     cp -a /etc/apt/sources.list /woc-apt-bak/; \
     mv /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list /woc-apt-bak/ 2>/dev/null || true; \
     { \
-      echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware"; \
-      echo "deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware"; \
+      echo "deb ${DEBIAN_MIRROR}/debian bookworm main contrib non-free non-free-firmware"; \
+      echo "deb ${DEBIAN_MIRROR}/debian bookworm-updates main contrib non-free non-free-firmware"; \
       echo "deb http://security.debian.org/debian-security/ bookworm-security main contrib non-free non-free-firmware"; \
     } > /etc/apt/sources.list; \
     echo "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/${CHROMIUM_SNAPSHOT}/ bookworm-security main" \
       > /etc/apt/sources.list.d/woc-chromium-pin.list; \
     printf 'Package: chromium*\nPin: version %s\nPin-Priority: 1001\n' "${CHROMIUM_VERSION}" \
       > /etc/apt/preferences.d/woc-chromium-pin; \
-    apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; \
+    apt-get -o Acquire::Languages=none -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update; \
     apt-get install -y --no-install-recommends \
         curl ca-certificates locales dpkg \
         fonts-wqy-zenhei fonts-wqy-microhei fonts-noto-cjk fonts-noto-color-emoji \
@@ -44,6 +45,7 @@ RUN set -eux; \
         xz-utils \
         chromium="${CHROMIUM_VERSION}" \
         xdotool xclip \
+        python3 python3-pip python3-gi gir1.2-gtk-3.0 python3-cryptography \
         xwallpaper xsettingsd \
         # 微信原生版是 Qt 程序，依赖一组 xcb 平台库；libxcb-cursor0 由 Qt 动态 dlopen，ldd 查不到，需主动装。
         libatomic1 libxdamage1 libxkbcommon-x11-0 \
@@ -89,7 +91,7 @@ RUN set -eux; \
     rm -f /usr/local/bin/Xvnc /usr/local/bin/vncserver /usr/local/bin/vncconfig /usr/local/bin/vncpasswd \
           /usr/local/bin/kasmvncpasswd /usr/local/bin/kasmxproxy; \
     mv /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list /tmp/ 2>/dev/null || true; \
-    apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; \
+    apt-get -o Acquire::Languages=none -o Acquire::Retries=8 -o Acquire::ForceIPv4=true update; \
     apt-get install -y --no-install-recommends "$deb"; \
     mv /tmp/docker.list /tmp/nodesource.list /etc/apt/sources.list.d/ 2>/dev/null || true; \
     rm -f "$deb"; \
@@ -159,11 +161,30 @@ RUN set -eux; \
 # 微信下载/解压控制脚本（运行时由面板经 docker exec 触发，状态写入数据卷 /config/.woc-state）
 COPY wechat-ctl.sh /woc/wechat-ctl.sh
 RUN chmod 755 /woc/wechat-ctl.sh
+COPY woc-drag-source.py /woc/woc-drag-source.py
+RUN chmod 755 /woc/woc-drag-source.py && \
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+
+# 读侧：本地库解密/回放/缓存（只读）。运行时由面板经 docker exec 调 `python3 -m msgdb <cmd>`，
+# 所以模块放在 /woc 下并显式装 python3-cryptography（基础镜像自带 38.0.4，但不能依赖）。
+COPY msgdb /woc/msgdb
+RUN python3 -c 'import sys; sys.path.insert(0, "/woc"); import cryptography; from msgdb import crypto; assert len(crypto.SQLITE_MAGIC) == 16'
+# 语音消息解码：VoiceInfo 里是 Tencent SILK v3，silk-python 带 arm64/aarch64 与 x86_64 预编译 wheel（BSD）。
+RUN python3 -m pip install --no-cache-dir --break-system-packages --no-deps --only-binary=:all: \
+        --target /woc silk-python==0.2.8 && \
+    python3 -c 'import sys; sys.path.insert(0, "/woc"); import pysilk; assert hasattr(pysilk, "decode")'
 
 # v1.2.0 多应用：应用定义（app-defs.sh，被 autostart/app-ctl 引用）+ 通用安装/状态控制（app-ctl.sh，
 # 微信委托回 wechat-ctl.sh、其它应用各自实现）。app-defs.sh 是被 source 的、不需可执行位。
 COPY app-defs.sh app-ctl.sh /woc/
 RUN chmod 644 /woc/app-defs.sh && chmod 755 /woc/app-ctl.sh
+
+# 让面板可以通过 WOC_VNC_RESOLUTION 固定实例启动分辨率（留空则保持 base 的 1024x768）。
+# Xvnc 的参数写死在 base 镜像的 svc-kasmvnc/run 里，这里在构建期替换成可覆盖的默认值。
+RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
+    grep -qF -- '-geometry 1024x768' "$f"; \
+    sed -i 's#-geometry 1024x768#-geometry ${WOC_VNC_RESOLUTION:-1024x768}#' "$f"; \
+    grep -qF 'WOC_VNC_RESOLUTION' "$f"
 
 # openbox 会话启动时执行此脚本：等待微信就绪 + 常驻拉起微信 + 最小化自动复原看守
 COPY autostart /defaults/autostart

@@ -134,7 +134,9 @@ export function isRequestHostAllowed(
   let xfh = Array.isArray(forwardedHostHeader) ? forwardedHostHeader[0] : forwardedHostHeader;
   if (xfh) {
     xfh = xfh.split(',')[0]; // 多级代理链取第一个（最初的客户端 Host）
-    if (isAllowedHost(parseHost(xfh), allowlist)) return true;
+    return isAllowedHost(parseHost(xfh), allowlist);
   }
-  return false;
+  // 单段容器名 / IP 字面量 / localhost 不可能被 DNS-rebinding 利用（攻击者的 Host 必然是多段域名），
+  // 直连内部地址放行；否则 agent 容器访问 http://woc-panel:8080/mcp 会被 400 挡掉。
+  return true;
 }

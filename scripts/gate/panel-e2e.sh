@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 面板端到端回归（doc/dev/发布门禁.md §4 与历次修复的可执行版本，本地与 CI 共用）。
 # 用一个临时面板 + 一个 Chromium 实例，经面板 HTTP 接口走用户会走的路径，验证：
-#   部署约束（日志上限、实例网络隔离）、桌面反代（含 #179 大 cookie）、上传、取回图片、
+#   部署约束（日志上限、实例网络隔离）、桌面反代（含 #179 大 cookie）、上传、取回图片、MCP 端点、
 #   实例内输入代理（中文 / 按键按序送达、无焦点拒绝、大 PNG 粘贴）、
 #   重启时应用正常退出、WOC_DATA_ROOT 填错时明确报错（#133）、删除实例清理数据卷。
 # 用法：scripts/gate/panel-e2e.sh <面板镜像> <实例镜像>
@@ -15,6 +15,7 @@ NAME=woc-e2e-panel
 NET=woc-e2e-instances
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/woc-e2e.XXXXXX")"
 JAR="$WORK/jar"
+MCP_TOKEN=e2e-mcp-token-0123456789abcdef
 FAILED=0
 IDS=()
 
@@ -73,7 +74,7 @@ prefs_exit_type() { # 读数据卷里 Chromium 的 exit_type（运行中 = Crash
 }
 
 echo "面板端到端：面板 $PANEL_IMG · 实例 $INST_IMG"
-if start_panel; then note "面板启动并登录"; else bad "面板没起来或登录失败"; docker logs "$NAME" 2>&1 | tail -30; exit 1; fi
+if start_panel -e MCP_AUTH_TOKEN="$MCP_TOKEN" -e MCP_ALLOW_WRITE=1; then note "面板启动并登录"; else bad "面板没起来或登录失败"; docker logs "$NAME" 2>&1 | tail -30; exit 1; fi
 
 ID=$(create_instance e2e)
 [ -n "$ID" ] && IDS+=("$ID")
@@ -125,6 +126,24 @@ docker exec -u abc "$C" sh -c 'DISPLAY=:1 xclip -selection clipboard -t image/pn
 sleep 1
 curl -s -b "$JAR" -o "$WORK/got.png" "$U/api/instances/$ID/clipboard-image"
 cmp -s "$WORK/t.png" "$WORK/got.png" && note "取回的图片与原图逐字节一致" || bad "取回的图片与原图不一致"
+
+# --- MCP 端点（doc/MCP.md）：鉴权；只读工具拿到窗口信息和截图 ---
+mcp() { # mcp <工具名> <参数 JSON>：打印 JSON-RPC 响应；每次最多等 6 秒
+  curl -s -m 6 -H "authorization: Bearer $MCP_TOKEN" -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$U/mcp"
+}
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$U/mcp")
+[ "$code" = 401 ] && note "MCP 不带令牌 401" || bad "MCP 不带令牌应为 401，实际：$code"
+list=$(curl -s -H "authorization: Bearer $MCP_TOKEN" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$U/mcp")
+case "$list" in *'"name":"woc_window_info"'*'"name":"woc_screenshot"'*) note "MCP tools/list 有窗口信息与截图工具" ;;
+  *) bad "MCP tools/list 缺少预期工具：$(printf '%s' "$list" | head -c 200)" ;; esac
+win=$(mcp woc_window_info "{\"instance_id\":\"$ID\"}")
+case "$win" in *'display_width'*) note "MCP woc_window_info 返回桌面信息" ;;
+  *) bad "MCP woc_window_info 没拿到桌面信息：$(printf '%s' "$win" | head -c 200)" ;; esac
+shot=$(mcp woc_screenshot "{\"instance_id\":\"$ID\",\"max_width\":640}")
+case "$shot" in *'iVBORw0KGgo'*) note "MCP 截图是 PNG" ;;
+  *) bad "MCP woc_screenshot 没返回 PNG：$(printf '%s' "$shot" | head -c 200)" ;; esac
 
 # --- 实例内输入代理（woc-agent）：经面板接口打中文、按键、粘贴，按顺序进到应用里 ---
 # 另开一个 Chromium 窗口，里面一个文本框，内容实时写进窗口标题（标题 = E2E:<字数>:<JSON>），从标题读回来比对。
