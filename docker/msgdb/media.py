@@ -28,7 +28,8 @@ TMP_MAX_AGE = 24 * 3600
 IMAGE_TYPES = {3}
 VIDEO_TYPES = {43}
 FILE_TYPES = {49}  # appmsg type=6 才真正是文件；peek 内部再按 XML 过滤
-MEDIA_TYPES = IMAGE_TYPES | VIDEO_TYPES | FILE_TYPES
+VOICE_TYPES = {34}
+MEDIA_TYPES = IMAGE_TYPES | VIDEO_TYPES | FILE_TYPES | VOICE_TYPES
 
 SIGS = (
     (b"\xff\xd8\xff", "image/jpeg", "jpg"),
@@ -121,6 +122,88 @@ def decode_v2(blob: bytes, files_root: Path, account: str) -> bytes:
             errors.append(str(exc))
     keys = _image_keys(files_root, account)
     raise MediaError("v2_decode_failed", f"试了 {len(keys)} 把密钥: {errors}")
+
+
+# ---------- 语音（media_0.db / VoiceInfo） ----------
+
+def _voice_message(reader: "query.Reader", chat: str, local_id: int) -> dict | None:
+    """语音消息（local_type=34）的解码元信息；不是语音返回 None。"""
+    try:
+        con, table = reader._msg_db(chat)
+    except query.QueryError:
+        return None
+    try:
+        row = con.execute(f"SELECT * FROM {table} WHERE local_id=?", (local_id,)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    if (int(row["local_type"]) & 0xFFFFFFFF) != 34:
+        return None
+    return query.decode_message(row, "@chatroom" in chat)
+
+
+def _voice_data(reader: "query.Reader", chat: str, local_id: int, meta: dict) -> bytes | None:
+    """从已解密的 message/media_N.db 的 VoiceInfo 取语音原始数据（SILK）。
+
+    优先按 svr_id 查；查不到再用 Name2Id 把会话映射到 chat_name_id + local_id。
+    """
+    svr = meta.get("server_id")
+    for path in sorted((reader.base / "message").glob("media_*.db")):
+        try:
+            con = reader._conn(path)
+        except Exception:
+            continue
+        row = None
+        if svr is not None:
+            try:
+                row = con.execute(
+                    "SELECT voice_data FROM VoiceInfo WHERE svr_id=? LIMIT 1", (int(svr),)
+                ).fetchone()
+            except Exception:
+                row = None
+        if not row:
+            try:
+                id_row = con.execute(
+                    "SELECT rowid FROM Name2Id WHERE user_name=? LIMIT 1", (chat,)
+                ).fetchone()
+                if id_row:
+                    row = con.execute(
+                        "SELECT voice_data FROM VoiceInfo WHERE chat_name_id=? AND local_id=? LIMIT 1",
+                        (int(id_row[0]), local_id),
+                    ).fetchone()
+            except Exception:
+                row = None
+        if row and row[0]:
+            data = row[0]
+            return bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else None
+    return None
+
+
+def _silk_to_wav(data: bytes) -> tuple[bytes, int]:
+    """SILK v3（#!SILK_V3）→ 24kHz 单声道 16bit WAV；返回 (wav_bytes, duration_ms)。"""
+    try:
+        import io
+        import wave
+
+        import pysilk
+    except Exception as exc:
+        raise MediaError("voice_decode_unavailable", f"缺少 silk 解码库: {exc}") from exc
+    pcm_out = io.BytesIO()
+    try:
+        pysilk.decode(io.BytesIO(data), pcm_out, sample_rate=24000)
+    except Exception as exc:
+        raise MediaError("voice_decode_failed", str(exc)) from exc
+    pcm = pcm_out.getvalue()
+    if not pcm:
+        raise MediaError("voice_decode_failed", "空音频")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(pcm)
+    return buf.getvalue(), round(len(pcm) / 2 / 24000 * 1000)
 
 
 # ---------- 映射 ----------
@@ -263,6 +346,32 @@ def locate(
         with store.SyncLock(root):
             sync_mod.sync(root, files_root, passphrase)
 
+    # 路径 V：语音（local_type=34），数据在已解密的 message/media_N.db → VoiceInfo
+    voice_meta = _voice_message(reader, chat, local_id)
+    if voice_meta is not None:
+        voice_raw = _voice_data(reader, chat, local_id, voice_meta)
+        if not voice_raw:
+            raise MediaError("media_not_downloaded", f"{chat}#{local_id} 的语音数据不在 media_*.db")
+        wav, duration_ms = _silk_to_wav(voice_raw)
+        if len(wav) > MEDIA_MAX_MB * 1024 * 1024:
+            raise MediaError("media_too_large", f"{len(wav)} B")
+        md5 = hashlib.md5(voice_raw).hexdigest()
+        tmp = store.tmp_dir(root)
+        out = tmp / f"{md5}.wav"
+        out.write_bytes(wav)
+        try:  # 顺手清扫过期临时文件
+            now = time.time()
+            for old in tmp.iterdir():
+                if old != out and now - old.stat().st_mtime > TMP_MAX_AGE:
+                    old.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "kind": "voice", "variant": "original", "path": str(out), "size": len(wav),
+            "mime": "audio/wav", "file_md5": md5,
+            "create_time": voice_meta.get("create_time", 0), "duration_ms": duration_ms,
+        }
+
     # 路径 A：message_resource 映射（图片 / 视频）
     row = None
     cands = None
@@ -346,6 +455,20 @@ def peek(
 
     缓存里没有映射库（老缓存/首次 sync 前）或映射缺失一律返回 None，事件流照常推消息本体。
     """
+    voice_meta = _voice_message(reader, chat, local_id)
+    if voice_meta is not None:
+        voice_raw = _voice_data(reader, chat, local_id, voice_meta)
+        if voice_raw:
+            return {
+                "kind": "voice", "variant": "original", "size": len(voice_raw),
+                "file_md5": hashlib.md5(voice_raw).hexdigest(),
+                "create_time": voice_meta.get("create_time", 0), "exists": True,
+            }
+        return {
+            "kind": "voice", "variant": "original", "size": voice_meta.get("voice_size"),
+            "file_md5": hashlib.md5(f"voice:{chat}:{local_id}".encode()).hexdigest(),
+            "create_time": voice_meta.get("create_time", 0), "exists": False,
+        }
     row = None
     cands = None
     md5 = ""

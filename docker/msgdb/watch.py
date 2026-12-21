@@ -273,6 +273,9 @@ def collect(
                     preview = " ".join(body.split())[:PREVIEW_LIMIT]
                 elif base_type == 49:
                     preview = " ".join((app_title or body).split())[:PREVIEW_LIMIT]
+                elif base_type == 34:
+                    voice_ms = query._voice_payload(text).get("duration_ms")
+                    preview = f"[语音 {voice_ms / 1000:.1f}s]" if voice_ms else "[语音]"
                 elif base_type >= 10000:
                     # 系统消息：可读摘要（"X 撤回了一条消息"），没有就退回原文
                     sub, summary = query._system_payload(text)

@@ -102,6 +102,14 @@ def build(root: Path) -> None:
             ),
             src(SELF),
         ),
+        (
+            7, 17, 34, 1, 1700000007,
+            zstd(
+                b'<?xml version="1.0"?><msg><voicemsg voicelength="3000" length="123" '
+                b'voiceformat="4" /></msg>'
+            ),
+            None,
+        ),
     ]
     con.executemany(f"INSERT INTO {table} VALUES(?,?,?,?,?,?,?)", rows)
     con.commit()
@@ -119,13 +127,13 @@ def main() -> int:
 
     # 1) 对齐游标：不返回历史，给出 latest
     align = watch.collect(root, files, [(GROUP, -1)], do_sync=False)
-    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 6
+    assert align["messages"] == [] and align["chats"][GROUP]["latest"] == 7
     assert align["chats"][GROUP]["name"] == "测试群"
     print("1. 游标对齐不返回历史 ✓")
 
     # 2) 增量：@ 判定、名称、摘要（含引用消息）
     out = watch.collect(root, files, [(GROUP, 0)], do_sync=False)
-    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3, 4, 5, 6]
+    assert [m["local_id"] for m in out["messages"]] == [1, 2, 3, 4, 5, 6, 7]
     at = out["messages"][0]
     assert at["mention_self"] is True and at["preview"] == "@AnBot 你好"
     assert at["sender_name"] == "小B备注" and at["chat_name"] == "测试群"
@@ -138,7 +146,7 @@ def main() -> int:
     print("2. @ 判定、名称与摘要 ✓")
 
     # 3) 非文本不卡游标：游标推到 latest
-    assert out["chats"][GROUP]["next_cursor"] == 6
+    assert out["chats"][GROUP]["next_cursor"] == 7
     print("3. 游标越过非文本消息 ✓")
 
     # 3b) 引用消息：zstd 解压后识别为 quote，摘要为标题，@ 判定命中
@@ -147,9 +155,15 @@ def main() -> int:
     assert quote["mention_self"] is True and quote["is_self"] is False
     print("3b. 引用消息识别与 @ 判定 ✓")
 
+    # 3c) 语音消息：摘要带时长，media 元信息为 voice
+    voice = out["messages"][6]
+    assert voice["type"] == "voice" and voice["preview"] == "[语音 3.0s]"
+    assert voice["media"]["kind"] == "voice" and voice["media"]["exists"] is False
+    print("3c. 语音消息摘要与 media ✓")
+
     # 4) 只取增量
     tail = watch.collect(root, files, [(GROUP, 2)], do_sync=False)
-    assert [m["local_id"] for m in tail["messages"]] == [3, 4, 5, 6]
+    assert [m["local_id"] for m in tail["messages"]] == [3, 4, 5, 6, 7]
     print("4. since 之后只返回增量 ✓")
 
     # 4b) 私聊只有对方发来的算被 @（没有 atuserlist 也成立）

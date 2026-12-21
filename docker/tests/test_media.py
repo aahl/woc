@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import io
+import math
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
@@ -25,6 +28,20 @@ MD5_V = "c" * 32  # 视频
 TS = 1796736000  # 2026-12 附近
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x11" * 100
+
+
+def make_silk(seconds: float = 0.3) -> bytes:
+    """用 silk-python 合成一段可解码的 SILK v3（测试夹具不依赖真实语音）。"""
+    import pysilk
+
+    samples = [
+        int(10000 * math.sin(2 * math.pi * 440 * i / 24000))
+        for i in range(int(24000 * seconds))
+    ]
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    out = io.BytesIO()
+    pysilk.encode(io.BytesIO(pcm), out, sample_rate=24000, bit_rate=24000, tencent=True)
+    return out.getvalue()
 
 
 def aes_key() -> bytes:
@@ -118,6 +135,7 @@ def build(root: Path, files: Path) -> None:
         '<?xml version="1.0"?><msg><appmsg><title>x.txt</title><type>6</type>'
         "<appattach><totallen>1</totallen></appattach></appmsg></msg>"
     )
+    silk = make_silk()
     con = sqlite3.connect(base / "message" / "message_0.db")
     con.execute("CREATE TABLE Name2Id(rowid INT PRIMARY KEY, user_name TEXT)")
     tbl = "Msg_" + hashlib.md5(CHAT.encode()).hexdigest()
@@ -139,10 +157,37 @@ def build(root: Path, files: Path) -> None:
             (10, 56, 49, 1, TS, file_glob, 0),
             # 11：普通文本（type=1），正文恰好含 <type>6</type> → 不算文件
             (11, 57, 1, 1, TS, text_like_file, 0),
+            # 12：语音（34）有 VoiceInfo；13：语音但 VoiceInfo 缺失
+            (
+                12, 120, 34, 1, TS,
+                f'<?xml version="1.0"?><msg><voicemsg voicelength="300" length="{len(silk)}" '
+                'voiceformat="4" voiceurl="" aeskey="" /></msg>',
+                0,
+            ),
+            (
+                13, 121, 34, 1, TS,
+                '<?xml version="1.0"?><msg><voicemsg voicelength="500" length="999" '
+                'voiceformat="4" /></msg>',
+                0,
+            ),
         ],
     )
     con.commit()
     con.close()
+
+    # 语音数据：media_0.db 的 VoiceInfo（svr_id=120 → local_id=12）
+    vcon = sqlite3.connect(base / "message" / "media_0.db")
+    vcon.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY)")
+    vcon.execute("INSERT INTO Name2Id VALUES(?)", (CHAT,))
+    vcon.execute(
+        "CREATE TABLE VoiceInfo(chat_name_id INTEGER, create_time INTEGER, local_id INTEGER, "
+        "svr_id INTEGER, voice_data BLOB, data_index TEXT DEFAULT '0')"
+    )
+    vcon.execute(
+        "INSERT INTO VoiceInfo VALUES(1,?,?,?,?, '0')", (TS, 12, 120, silk)
+    )
+    vcon.commit()
+    vcon.close()
     fdir = files / ACCOUNT / "msg" / "file" / m
     fdir.mkdir(parents=True)
     (fdir / "demo.txt").write_bytes(b"F" * 50)
@@ -281,6 +326,27 @@ def main() -> int:
     meta = media.locate(reader, files, root, CHAT, 5, do_sync=False)
     assert meta["kind"] == "file" and meta["filename"] == "demo.txt"
     print("8h. 映射库缺失仍能下文件 ✓")
+
+    # 9) 语音消息：media_0.db 的 VoiceInfo → SILK 解码为 WAV
+    meta = media.locate(reader, files, root, CHAT, 12, do_sync=False)
+    assert meta["kind"] == "voice" and meta["mime"] == "audio/wav"
+    wav = Path(meta["path"]).read_bytes()
+    assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE" and len(wav) > 44
+    assert abs(meta["duration_ms"] - 300) <= 100, meta["duration_ms"]
+    print("9. 语音 SILK → WAV ✓")
+
+    # 9b) peek 语音元信息
+    pk = media.peek(reader, files, CHAT, 12)
+    assert pk["kind"] == "voice" and pk["exists"] is True and pk["file_md5"] == meta["file_md5"]
+    print("9b. 语音 peek ✓")
+
+    # 9c) 语音消息存在但 VoiceInfo 里没有数据 → media_not_downloaded
+    try:
+        media.locate(reader, files, root, CHAT, 13, do_sync=False)
+        raise AssertionError("应当报 media_not_downloaded")
+    except media.MediaError as exc:
+        assert exc.code == "media_not_downloaded", exc.code
+    print("9c. 语音缺失数据错误码 ✓")
 
     reader.close()
     print("全部通过")

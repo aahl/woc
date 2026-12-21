@@ -61,7 +61,7 @@
 | `woc_search_messages` | 关键词搜索（整表 LIKE）；给 `chat` 或 `since` 限定范围，否则可能 `scan_truncated` |
 | `woc_list_contacts` | 联系人 / 群搜索（≥2 字符），不返回手机号 |
 | `woc_get_chat_members` | 群成员，从群 protobuf 解析（`source=room_data`，全量含潜水的，名字是群昵称）；解析失败回落消息反推（`degraded=true`，只有发过言的） |
-| `woc_get_media` | 图片/视频/文件元信息 + 签名下载 URL（绝对地址，24 小时有效）；图片优先原图、没下载过回落缩略图（看 `variant`）；文件按原文件名返回、mime 按扩展名推断；可选 `base64=true` 直接返回 base64 内容（上限 10 MiB） |
+| `woc_get_media` | 图片/视频/文件/语音元信息 + 签名下载 URL（绝对地址，24 小时有效）；图片优先原图、没下载过回落缩略图（看 `variant`）；文件按原文件名返回、mime 按扩展名推断；语音解码为 `audio/wav`，`kind:"voice"`；可选 `base64=true` 直接返回 base64 内容（上限 10 MiB） |
 
 - 未读数来自 PC 客户端快照，人一点开会话就清零，只用于展示；读工具不会把消息标记为已读。
 - 限速按实例 120 次/分、单会话 30 次/分；单次响应超过 512 KB 会按整条回退并置 `truncated=true`。
@@ -82,7 +82,7 @@ curl -N -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
 | `instance_id` | 必填 |
 | `chat` | 必填，可重复（`?chat=a&chat=b`）；`chat=*` 表示全部会话，`WOC_EVENTS_CHATS` 非空时禁用 |
 | `mention` | `self` 只推被 @ 的消息；私人聊天只算对方发来的（`is_self=false`），自己发的不算 |
-| `types` | 默认 `text`；可选 `text` / `image` / `quote`（引用回复，appmsg type 57）/ `app` 等；图片/视频等只带类型标签，不带内容 |
+| `types` | 默认 `text`；可选 `text` / `image` / `voice` / `quote`（引用回复，appmsg type 57）/ `app` 等；图片/视频/语音等只带类型标签与 media 元信息，不带内容 |
 
 事件：`woc/hello`（连接握手，带当前游标与同步状态）、`woc/message`（80 字摘要 + `chat_name` / `sender_name` + `is_self`）、`woc/gap`（缓冲补不上时明说缺口）、`woc/error`（同步失败，流不断，连续 10 次才断）。
 

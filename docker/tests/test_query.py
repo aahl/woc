@@ -117,10 +117,15 @@ def build(root: Path) -> None:
                 "<content>hello direct</content></refermsg>"
                 "</appmsg></msg>"
             )
+            voice_xml = (
+                '<?xml version="1.0"?><msg><voicemsg voicelength="6080" length="11597" '
+                'voiceformat="4" voiceurl="" aeskey="" /></msg>'
+            )
             rows = [
                 (1, 11, 1, 1, 1700000000, "hello direct", 0),
                 (2, 12, 49, 1, 1700000002, '<msg><appmsg><title>链接标题</title><url>https://x</url></appmsg></msg>', 0),
                 (3, 13, 49, 1, 1700000003, quote_xml, 0),
+                (4, 14, 34, 1, 1700000004, voice_xml, 0),
             ]
         else:
             revoke_xml = (
@@ -168,6 +173,8 @@ def main() -> int:
         "local_id": 1,
     }, quote["quote"]
     assert got[1]["sender"] == "wxid_a" and got[1]["sender_name"] == "阿A"
+    voice = got[4]
+    assert voice["type"] == "voice" and voice["duration_ms"] == 6080 and voice["voice_size"] == 11597
     print("2. 直聊消息与 49 类解析（含引用）✓")
 
     # 3) 群消息：前缀剥离、发送者（群昵称优先）、zstd

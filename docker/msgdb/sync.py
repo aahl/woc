@@ -1,7 +1,7 @@
 """扫描账号目录、解密、回放 WAL、写缓存、更新状态。
 
-只处理需要的库：session / contact / message_N（跳过 *_fts）与
-message/message_resource.db（媒体映射，见 doc §15）。
+只处理需要的库：session / contact / message_N（跳过 *_fts）、
+message/message_resource.db（媒体映射，见 doc §15）与 message/media_N.db（语音数据）。
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ def wanted(rel: Path) -> bool:
     if text.startswith("message/message_") and text.endswith(".db"):
         name = rel.name
         return "_fts" not in name and "resource" not in name
+    if text.startswith("message/media_") and text.endswith(".db"):
+        return rel.name[len("media_") : -len(".db")].isdigit()
     return False
 
 

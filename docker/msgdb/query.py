@@ -134,6 +134,8 @@ def _quote_payload(text: str) -> dict | None:
         tm = re.search(r"<title>(.*?)</title>", content, re.S)
         if tm:
             snippet = _xml_text(tm.group(1))[:500]
+    elif qtype == 34:
+        snippet = "[语音]"
     elif qtype == 3:
         snippet = "[图片]"
     elif qtype == 43:
@@ -145,6 +147,18 @@ def _quote_payload(text: str) -> dict | None:
         "sender_name": field("displayname"),
         "text": snippet,
     }
+
+
+def _voice_payload(text: str) -> dict:
+    """34 类语音消息：尽量抽时长（毫秒）与字节数。"""
+    m = re.search(r"<voicemsg\b[^>]*>", text or "", re.S)
+    attrs = m.group(0) if m else (text or "")
+    out: dict[str, int] = {}
+    for key, name in (("voicelength", "duration_ms"), ("length", "voice_size")):
+        am = re.search(rf'\b{key}="(\d+)"', attrs)
+        if am:
+            out[name] = int(am.group(1))
+    return out
 
 
 def _system_payload(text: str) -> tuple[str | None, str]:
@@ -196,6 +210,9 @@ def decode_message(row: sqlite3.Row, is_group: bool) -> dict:
             if quote:
                 item["quote"] = quote
         item["text"] = body[:TEXT_LIMIT]
+    elif base_type == 34:
+        item.update(_voice_payload(text))
+        item["text"] = ""
     elif base_type >= 10000:
         # 系统消息：原文保留（XML 或纯文本），另给 sub_type 与可读摘要
         item["text"] = text[:TEXT_LIMIT]

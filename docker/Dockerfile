@@ -45,7 +45,7 @@ RUN set -eux; \
         xz-utils \
         chromium="${CHROMIUM_VERSION}" \
         xdotool xclip \
-        python3 python3-gi gir1.2-gtk-3.0 python3-cryptography \
+        python3 python3-pip python3-gi gir1.2-gtk-3.0 python3-cryptography \
         xwallpaper xsettingsd \
         # 微信原生版是 Qt 程序，依赖一组 xcb 平台库；libxcb-cursor0 由 Qt 动态 dlopen，ldd 查不到，需主动装。
         libatomic1 libxdamage1 libxkbcommon-x11-0 \
@@ -169,6 +169,10 @@ RUN chmod 755 /woc/woc-drag-source.py && \
 # 所以模块放在 /woc 下并显式装 python3-cryptography（基础镜像自带 38.0.4，但不能依赖）。
 COPY msgdb /woc/msgdb
 RUN python3 -c 'import sys; sys.path.insert(0, "/woc"); import cryptography; from msgdb import crypto; assert len(crypto.SQLITE_MAGIC) == 16'
+# 语音消息解码：VoiceInfo 里是 Tencent SILK v3，silk-python 带 arm64/aarch64 与 x86_64 预编译 wheel（BSD）。
+RUN python3 -m pip install --no-cache-dir --break-system-packages --no-deps --only-binary=:all: \
+        --target /woc silk-python==0.2.8 && \
+    python3 -c 'import sys; sys.path.insert(0, "/woc"); import pysilk; assert hasattr(pysilk, "decode")'
 
 # v1.2.0 多应用：应用定义（app-defs.sh，被 autostart/app-ctl 引用）+ 通用安装/状态控制（app-ctl.sh，
 # 微信委托回 wechat-ctl.sh、其它应用各自实现）。app-defs.sh 是被 source 的、不需可执行位。
