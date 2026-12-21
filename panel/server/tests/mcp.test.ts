@@ -1360,6 +1360,41 @@ test('queued send keeps open, cleanup, paste, verification and trigger under one
   }
 });
 
+test('transient desktop precondition failure retries without pausing the queue', async () => {
+  const fp = makeTestFingerprint();
+  let prepareAttempts = 0;
+  let cleared = 0;
+  const handlers = testChat(async () => fp);
+  const srv = await buildMockMcpServer({
+    ...queueDeps(handlers),
+    prepareQueueDesktop: async () => {
+      prepareAttempts += 1;
+      throw new InputCommandError('input_precondition_failed', 'no', '微信主窗口未就绪');
+    },
+    clearInputInInstance: async () => { cleared += 1; },
+  });
+  const call = (name: string, args: object) => mcpCall(srv.url, name, { ...queueInstance, ...args });
+  try {
+    const queued = await call('woc_queue_send', { username: 'test@chatroom', kind: 'text', text: 'hello' });
+    assert.equal(queued.state, 'queued');
+    let status: any;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      status = await call('woc_queue_status', { job_id: queued.job_id });
+      if (status.wait_reason === 'desktop_not_ready') break;
+      await delay(5);
+    }
+    assert.equal(status.state, 'queued', JSON.stringify(status));
+    assert.equal(status.wait_reason, 'desktop_not_ready');
+    assert.equal(status.paused, false);
+    assert.equal(prepareAttempts, 1);
+    assert.equal(cleared, 0);
+    const canceled = await call('woc_queue_cancel', { job_id: queued.job_id });
+    assert.equal(canceled.state, 'canceled');
+  } finally {
+    await srv.close();
+  }
+});
+
 test('queued image validates MIME, stages once and stops if a human arrives before Return', async () => {
   const clean = makeTestFingerprint({ editorGray: emptyEditorGray() });
   const staged = makeTestFingerprint();

@@ -103,7 +103,7 @@ test('only the queue head reports its wait and a canceled head does not carry it
   let now = 1000;
   const queue = new OperationQueue(() => now, () => undefined);
   try {
-    for (const reason of ['human_in_control', 'input_busy', 'rate_limited'] as const) {
+    for (const reason of ['human_in_control', 'input_busy', 'rate_limited', 'desktop_not_ready'] as const) {
       const head = enqueue(queue, 'a', async () => ({ reason, retryAfterMs: 10_000 }));
       const next = enqueue(queue, 'a', async () => opened);
       await setImmediate();

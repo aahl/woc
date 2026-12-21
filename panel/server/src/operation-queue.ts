@@ -9,7 +9,7 @@ export type QueueOutcome =
 
 type JobStatus = { state: 'queued' | 'running' | 'canceled' | 'expired' } | QueueOutcome;
 type Kind = 'open' | 'text' | 'image' | 'video';
-type QueueWait = { reason: 'human_in_control' | 'input_busy' | 'rate_limited' | 'send_in_progress'; retryAfterMs: number };
+type QueueWait = { reason: 'human_in_control' | 'input_busy' | 'rate_limited' | 'send_in_progress' | 'desktop_not_ready'; retryAfterMs: number };
 export type QueueAttempt = QueueOutcome | QueueWait;
 interface WaitView { wait_reason?: QueueWait['reason']; retry_after_ms?: number }
 interface QueueError { ok: false; error: string }

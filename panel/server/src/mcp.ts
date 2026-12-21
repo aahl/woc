@@ -155,6 +155,8 @@ const DEFAULT_SEND_MIN_INTERVAL_MS = 3_000;
 const MAX_VIDEO_SEND_BYTES = 100 * 1024 * 1024;
 const VIDEO_TOKEN_TTL_MS = 10 * 60_000;
 const MAX_VIDEO_TOKENS = 32; // 100 MiB cap on a video file dispatched from the instance
+// 刚登录/补同步时微信桌面可能短暂未就绪：前置检查失败且确认没发出时短退避重试，不暂停整个实例队列。
+const PRECONDITION_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 15_000] as const;
 const MAX_MEDIA_BASE64_BYTES = 10 * 1024 * 1024;
 
 async function readMediaFileBytes(inst: Instance, path: string, maxBytes = MAX_MEDIA_BASE64_BYTES): Promise<Buffer | null> {
@@ -1343,7 +1345,9 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
     if (retryAfterMs > 0) return { reason: 'rate_limited', retryAfterMs };
   });
 
-  const execute = async (id: string, username: string, operation: Operation, handlers: OpenChatDeps): Promise<QueueAttempt> => {
+  type PreconditionRetryState = { attempt: number };
+
+  const execute = async (id: string, username: string, operation: Operation, handlers: OpenChatDeps, retry?: PreconditionRetryState): Promise<QueueAttempt> => {
     const inst = deps.findInstance(id);
     if (!inst || instanceAppType(inst) !== 'wechat') return failed('instance_not_found');
     const human = () => closing || humanInControl(inst) !== null;
@@ -1453,6 +1457,19 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
     } catch (e) {
       if (!desktopTouched && isInputBusy(e)) return { reason: 'input_busy', retryAfterMs: 250 };
       const code = e instanceof InputCommandError || e instanceof VideoSendError ? e.code : 'operation_uncertain';
+      if (
+        e instanceof InputCommandError &&
+        e.code === 'input_precondition_failed' &&
+        e.dispatched === 'no'
+      ) {
+        const delayMs = retry ? PRECONDITION_RETRY_DELAYS_MS[retry.attempt] : undefined;
+        if (retry && delayMs !== undefined) {
+          retry.attempt += 1;
+          return { reason: 'desktop_not_ready', retryAfterMs: delayMs };
+        }
+        // 已确认没有按下发送：只让本条失败，不暂停后续队列
+        return failed(code);
+      }
       return desktopTouched ? blocked(code, trigger !== 'no' ? trigger :
         e instanceof InputCommandError || e instanceof VideoSendError ? e.dispatched : 'unknown') : failed('operation_failed');
     } finally {
@@ -1461,13 +1478,16 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState, agentSessions: 
   };
 
   // Capture only normalized payloads; do not retain the JSON-RPC request or base64 source string.
-  const queueExecution = (id: string, username: string, operation: Operation, handlers: OpenChatDeps, tool: string) => async () => {
-    const started = state.now();
-    const outcome = await execute(id, username, operation, handlers);
-    if (!('retryAfterMs' in outcome)) auditWrite({ tool, instance_id: id,
-      result: outcome.state === 'blocked' ? 'error' : outcome.state === 'failed' ? 'rejected' : 'ok',
-      error: 'error' in outcome ? outcome.error : undefined, duration_ms: state.now() - started });
-    return outcome;
+  const queueExecution = (id: string, username: string, operation: Operation, handlers: OpenChatDeps, tool: string) => {
+    const retryState: PreconditionRetryState = { attempt: 0 };
+    return async () => {
+      const started = state.now();
+      const outcome = await execute(id, username, operation, handlers, retryState);
+      if (!('retryAfterMs' in outcome)) auditWrite({ tool, instance_id: id,
+        result: outcome.state === 'blocked' ? 'error' : outcome.state === 'failed' ? 'rejected' : 'ok',
+        error: 'error' in outcome ? outcome.error : undefined, duration_ms: state.now() - started });
+      return outcome;
+    };
   };
 
   const instructions = state.allowWrite
